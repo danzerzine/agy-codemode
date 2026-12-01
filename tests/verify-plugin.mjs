@@ -161,7 +161,7 @@ async function testMultiFileBatchRefactor() {
     const run = await engine.execute({
       cwd: tmpWs,
       code: `
-        await shell({ command: "rm -f packages/server/src/password.ts" });
+        await shell({ command: 'node -e "require(\\'node:fs\\').rmSync(\\'packages/server/src/password.ts\\', { force: true })"' });
         await write({
           path: "packages/server/src/email-signin.ts",
           content: "export const magicLink = true;\\n"
@@ -191,7 +191,7 @@ async function testMultiFileBatchRefactor() {
       "packages/server/src/email-signin.ts"
     ]);
     assert.equal(run.result.hitCount, 3);
-    assert.match(run.formatted, /> shell \[command=rm -f packages\/server\/src\/password\.ts\]/);
+    assert.match(run.formatted, /> shell \[command=node -e /);
     assert.match(run.formatted, /> write \[path=packages\/server\/src\/email-signin\.ts/);
     assert.match(run.formatted, /> multiEdit \[path=packages\/server\/src\/auth\.ts/);
 
