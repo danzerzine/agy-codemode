@@ -1,35 +1,38 @@
-# CodeMode Tool Policy (1x Default Agent, Swarm & Subagents)
+# CodeMode Tool Policy (1x Default Agent, Desktop UI Clarity, Swarm & Subagents)
 
-All workspace file, search, shell, and external MCP operations (including LSP servers such as Serena) are wrapped into the **`codemode_runtime`** MCP server (`execute`, `search`, `configure`).
+All workspace file, search, Git, shell, and external MCP operations (including LSP servers such as Serena) are wrapped into the **`codemode_runtime`** MCP server (`execute`, `search`, `configure`).
 
 ## Mandatory Execution Rules
 
-1. **Use `codemode_runtime` -> `execute` instead of raw built-in tools**:
-   - Whenever `codemode_runtime` is in your available tools, do **not** call `view_file`, `write_to_file`, `replace_file_content`, `multi_replace_file_content`, `list_dir`, `find_by_name`, `grep_search`, `run_command`, `read_url_content`, or external `mcp_*` tools directly.
-   - Batch discovery, symbol lookups, multi-file edits, and shell verification inside **a single `execute({ code, cwd? })` JavaScript/TypeScript program** per phase.
-   - **Read-only subagent fallback**: If you are running inside a specialized read-only subagent (such as `research`) where `codemode_runtime` is not present in your tool declarations, use your built-in read-only tools directly (if `strict` mode denies the first read call, retry once and the hook unlocks read-only fallback automatically).
-   - **Subagent spawning**: When calling `invoke_subagent` or `define_subagent` for tasks that read or edit code, keep MCP tools enabled (`enable_mcp_tools: true`) and never spawn custom `.agents/agents/*` profiles so sessions stay at the standard `1x` quota rate.
+1. **Always Provide Human-Readable `title` (and `files`) for Antigravity Desktop UI**:
+   - Every `codemode_runtime` -> `execute` call **MUST** include a concise, informative `title` describing what the script is doing and which module/files it touches (e.g., `title: "Обновление валидации токенов в src/auth.ts и запуск тестов"` or `title: "Inspect auth symbols & git diff"`), plus `files: ["src/auth.ts", ...]` when specific files are targeted.
+   - Never emit anonymous `execute({ code })` calls without `title` — users in Antigravity Desktop rely on `title` and `files` to follow your work step by step.
 
-2. **Swarm & Isolated Git Worktrees (`cwd`)**:
-   - If you are a `/swarm` worker or subagent assigned an isolated working copy / Git worktree, always pass your active workspace root in `cwd`: `execute({ cwd: "<your-worktree-path>", code: "..." })` (the `PreToolUse` hook also auto-injects `workspacePaths[0]` into `cwd` when omitted).
+2. **Batch Multi-Step Operations via `codemode_runtime` -> `execute`**:
+   - In **`hybrid`** mode (default), a single quick read-only lookup is allowed directly, while any mutating operation or multi-step chain (`2+` reads/searches, edits, shell commands, or MCP calls) must run inside a single `execute({ title, files?, code, cwd? })` program.
+   - In **`strict`** mode, **all** raw workspace/shell/MCP calls must run inside `execute`.
+   - **Read-only subagent fallback**: Specialized read-only subagents without `codemode_runtime` automatically receive built-in read access.
+   - **Subagent spawning (`1x` quota)**: Keep MCP tools enabled (`enable_mcp_tools: true`) when spawning code subagents and never create custom `.agents/agents/*` profiles so billing remains at standard `1x`.
 
-3. **Async Globals Available Inside `execute({ code, cwd? })`**:
-   - `read(path | { path, startLine?, endLine? })` -> `{ path, content, totalLines, truncated }`
-   - `write({ path, content, overwrite? })` -> `{ path, bytesWritten }`
-   - `edit({ path, oldString, newString, replaceAll? })` -> `{ path, replacements }`
-   - `multiEdit({ path, edits: [{ oldString, newString, replaceAll? }] })` -> `{ path, replacements }`
+3. **Swarm & Isolated Git Worktrees (`cwd`)**:
+   - When operating in an isolated `/swarm` worktree, pass `cwd: "<your-worktree-path>"` (also auto-injected by `PreToolUse`).
+
+4. **Async Globals Available Inside `execute({ title, files?, code, cwd?, dryRun? })`**:
+   - `read(path | { path, startLine?, endLine?, withLineNumbers?, ifModified? })` -> `{ path, content, unchanged?, totalLines, truncated }`
+   - `readMany(paths | { paths, withLineNumbers?, ifModified? })` -> `{ files, count }`
+   - `outline(path | { path })` -> `{ path, totalLines, count, symbols: [{ kind, name, line, signature }] }` (fast zero-LSP structural map)
+   - `write({ path, content, overwrite? })` -> atomic write with automatic rollback on unhandled script error
+   - `edit({ path, oldString, newString, replaceAll? })` -> exact + whitespace/indent-fuzzy replacement with near-miss line hints on failure
+   - `multiEdit({ path, edits })` -> atomic multi-chunk replacement
    - `list(path? | { path?, recursive?, maxDepth? })` -> `{ path, entries }`
    - `glob(pattern | { pattern, path?, excludes?, extensions?, maxResults? })` -> `{ matches, count }`
    - `grep({ query, path?, isRegex?, caseInsensitive?, includes?, maxResults? })` -> `{ matches: [{ file, line, text }], count }`
+   - `git.status()`, `git.diff({ path?, staged?, stat? })`, `git.log({ limit?, path? })` -> structured Git inspection
    - `shell(cmd | { command, cwd?, timeoutMs? })` -> `{ ok, exitCode, stdout, stderr }`
    - `fetch(url | { url, method?, headers?, body? })` -> `{ status, ok, text, json }`
-   - `mcp.<server>.<tool>(args)` or `mcpCall(server, tool, args)` -> call any connected upstream MCP server (e.g., `mcp.serena.find_symbol(...)`, `mcp.serena.find_referencing_symbols(...)`)
-   - `search({ query?, namespace? })` -> inspect connected MCP tools and TypeScript signatures
-   - `state` -> session JSON notebook (up to 1 MB) persisted across `execute` calls
+   - `mcp.<server>.<tool>(args)` or `mcpCall(server, tool, args)` -> call connected upstream MCP servers (Serena project activation is automatic)
+   - `search({ query?, namespace?, refresh? })` -> inspect built-in and cached MCP tool TypeScript signatures
+   - `state` -> conversation-scoped persistent JSON notebook (up to 1 MB)
 
-4. **Keep Context Small**:
-   - Filter, slice, and aggregate inside JavaScript (`await Promise.all(...)`) so raw file/LSP dumps stay inside the sandbox, and `return` only the concise data needed for your answer.
-
-5. **Serena seamless mode (when Serena MCP is installed)**:
-   - Project activation and workspace switching are handled automatically by `codemode_runtime` — no manual `activate_project` call is needed.
-   - Prefer `mcp.serena.get_symbols_overview`, `mcp.serena.find_symbol`, `mcp.serena.find_referencing_symbols`, and `mcp.serena.replace_symbol_body` inside `execute` for symbol-level navigation and refactoring.
+5. **Keep Context Small & Safe**:
+   - Filter, slice, and aggregate inside JavaScript (`await Promise.all(...)`) and `return` only compact summaries. Use `dryRun: true` to preview unified diffs before risky multi-file refactors.

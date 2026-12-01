@@ -1,0 +1,58 @@
+# Changelog
+
+All notable changes to **agy-codemode** are documented in this file.
+Format follows Keep a Changelog and Semantic Versioning.
+
+## [1.4.0] - 2026-12-01
+
+### Added
+
+- **Antigravity Desktop Rich Activity Visibility (4-Layer UI Integration)**:
+  - Added `title` and `files` as top-level leading properties on `codemode_runtime` `execute` so Google Antigravity Desktop displays human-readable step descriptions and target filenames on collapsed tool cards instead of generic `codemode execute` blocks.
+  - Added sub-millisecond static code analysis (`inferDesktopSummaryFromCode` in `scripts/hooks-handler.mjs`) that automatically extracts target files, searches, shell commands, and MCP calls into `overwrite.title` and `overwrite.files` via `PreToolUse` whenever the model omits `title`.
+  - Added real-time MCP `notifications/progress` streaming in `scripts/mcp-server.mjs` (when `_meta.progressToken` is supplied by the client) so Desktop spinners update live on every nested `read`, `edit`, `grep`, `shell`, and `mcp.*` call.
+  - Added a structured first-line `[CodeMode · <title>]` activity digest banner in `execute` results summarizing `Edited`, `Written`, `Read`, `Search`, `Shell`, and `MCP` operations for instant collapsed-card scanning.
+- **`hybrid` Enforcement Mode (New Default)**:
+  - Permits up to `hybridReadBudget` (default `1`) fast-path direct read-only tool calls per turn without `PreToolUse` denial overhead, while immediately gating mutating tools and multi-step read chains into `codemode_runtime` `execute`.
+  - Full backward compatibility preserved for `strict`, `smart`, and `off` modes (`CODEMODE_MODE=strict` behaves identically to v1.3.1).
+- **Atomic File Transactions & `dryRun` Overlay (`TransactionJournal`)**:
+  - Automatic pre-mutation snapshots across `write`, `edit`, and `multiEdit` with atomic temp-file + `rename` writes (preserving file permissions).
+  - Automatic workspace rollback on unhandled runtime errors (`rollbackOnError` / `atomicTransactions: true`) so multi-file `Promise.all` refactors never leave half-applied edits on disk.
+  - Added `dryRun: true` on `execute` to run scripts against an in-memory virtual filesystem overlay and return unified diff previews (`Dry-Run Diff Preview`) without modifying disk or executing mutating shell commands.
+- **3-Stage Fuzzy `edit()` & Diagnostic Near-Miss Line Hints**:
+  - Falls back from exact substring matching to trailing-whitespace-normalized matching (`trimmed`) and common-indent-normalized matching (`indent-fuzzy`) with automatic re-indentation when uniquely matched.
+  - Appends closest matching file lines with 1-indexed line numbers (`L42: ...`) on `oldString not found` errors, eliminating extra recovery `read()` turns.
+- **New Zero-Dependency Built-in Globals (`outline`, `readMany`, `git.*`) & Mtime Cache**:
+  - `outline(path)`: fast structural symbol extractor (classes, functions, interfaces, types, headings with line numbers) for JS/TS, Python, Go, Rust, and Markdown without requiring an external LSP.
+  - `readMany(paths, opts)`: concurrent batched file reader (concurrency 16) with per-file error resilience.
+  - `read({ path, withLineNumbers: true, ifModified: true })`: optional line-numbered output and session-scoped `mtimeMs + size` short-circuit cache (`unchanged: true`).
+  - `git.status()`, `git.diff()`, and `git.log()`: structured, shell-free `spawn("git", ...)` helpers.
+- **User CLI & Live Desktop Monitor (`scripts/cli.mjs`)**:
+  - Added `doctor`, `stats`, `watch` (real-time tail of `live-activity.jsonl`), `mode`, and `init` subcommands.
+- **Cumulative Context & Token Savings Telemetry**:
+  - Tracks bytes processed inside the VM vs bytes returned to LLM context, estimated tokens saved, fuzzy edits rescued, cache hits, and atomic rollbacks (`configure({ stats: true })` and `node scripts/cli.mjs stats`).
+
+### Changed
+
+- **Narrowed `PostToolUse` Hook Matcher (`hooks.json`)**:
+  - Replaced wildcard `".*"` with the exact wrapped-tool regex so Antigravity no longer spawns a cold Node.js process after unrelated non-workspace tools.
+- **UTF-8 Safe Output Budgeting, Trace Compression & Smart Serialization (`scripts/lib/engine.mjs`)**:
+  - Enforced `maxOutputBytes` across the entire response (including logs and diffs) using codepoint-safe `utf8SafeSlice` so multibyte Cyrillic/Unicode text is never split into `\uFFFD`.
+  - Consecutive repetitive trace lines (5+ calls to the same tool) automatically collapse into `tool ×N [sample1; sample2; ...]`.
+  - Arrays of flat objects serialize one record per line (`compactOutput: true`), cutting JSON token overhead by 25–40%.
+- **Session-Scoped `state` Isolation**:
+  - Scoped persistent `state` files by `conversationId` (`session-state-<id>.json`) to prevent parallel `/swarm` workers and concurrent chats from overwriting each other's state.
+- **Binary `Buffer` Framing, Worktree Pool & Disk Schema Cache in `McpBridge` (`scripts/lib/mcp-bridge.mjs`)**:
+  - Rewrote `StdioMcpClient` stdout framing on `Buffer` instead of string slicing to eliminate quadratic re-allocations and multibyte boundary bugs on large LSP responses.
+  - Added per-worktree pool keys (`serverKey::workspaceRoot`, LRU capped at 3) for single-project stdio MCP servers and `mcpIdleTimeoutMs` (default 5 min) child process reaping.
+  - Added persistent disk caching (`mcp-catalog-cache.json`) for `search()` with `refresh: true` override.
+- **Enhanced Fallback TypeScript Stripper (`scripts/lib/ts-strip.mjs`)**:
+  - Added recursive stripping inside template literal `${...}` interpolations, `satisfies` expressions, chained `as unknown as T` casts, generic function calls `fn<T>(...)`, and destructured parameter annotations.
+
+### Fixed
+
+- Fixed documentation drift in `skills/codemode-strict/SKILL.md` where `smart` was listed as the default mode and removed custom `agy --agent codemode` instructions that conflicted with Antigravity's strict `1x` quota rule (zero `agents/` folder).
+
+## [1.3.1] - Prior Release
+
+- Initial `1x`-quota Google Antigravity plugin with isolated `node:vm` sandbox, built-in file/search/shell/fetch tools, Serena auto-activation bridge, worktree `cwd` injection, and read-only subagent fallback.

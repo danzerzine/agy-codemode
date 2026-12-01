@@ -1,5 +1,10 @@
-.DS_Store
 node_modules/
+.DS_Store
 *.log
+.data/
+telemetry.json
+mcp-catalog-cache.json
+live-activity.jsonl
+session-state*.json
 .env
 .env.*

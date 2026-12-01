@@ -19,25 +19,51 @@ function parseCliArgs(argv) {
 }
 
 const { dataDir } = parseCliArgs(process.argv.slice(2));
-const mcpBridge = new McpBridge({ selfScriptPath: __filename });
+const mcpBridge = new McpBridge({ selfScriptPath: __filename, dataDir });
 const engine = new CodeModeEngine({ dataDir, mcpBridge });
 
 const TOOLS_SPEC = [
   {
     name: "execute",
+    annotations: {
+      title: "CodeMode Execute",
+      readOnlyHint: false,
+      openWorldHint: true
+    },
     description:
-      "Execute an async JavaScript/TypeScript program in CodeMode with direct access to all built-in workspace tools (`read`, `write`, `edit`, `multiEdit`, `list`, `glob`, `grep`, `shell`, `fetch` on `tools.*` and global scope), all connected MCP servers (`mcp.<server>.<tool>(args)` or `mcpCall(server, tool, args)`), progressive tool discovery (`search({ query, namespace })`), and persistent session `state`. Intermediate tool outputs remain inside the sandbox; only trace lines and the value returned by `return ...` enter context.",
+      "Execute an async JavaScript/TypeScript program in CodeMode with direct access to all built-in workspace tools (`read`, `readMany`, `outline`, `write`, `edit`, `multiEdit`, `list`, `glob`, `grep`, `git.*`, `shell`, `fetch`), connected MCP servers (`mcp.<server>.<tool>(args)`), progressive discovery (`search`), and persistent session `state`. Always populate `title` (and `files` when known) so Google Antigravity Desktop displays clear human-readable status instead of a generic tool label.",
     inputSchema: {
       type: "object",
       properties: {
+        title: {
+          type: "string",
+          description:
+            "Concise human-readable description shown in Antigravity Desktop UI (e.g. 'Refactor auth token verification & run tests' or 'Поиск usages и чтение src/auth.ts')."
+        },
+        files: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Optional list of primary files or directories inspected or modified in this step (shown in Desktop UI preview)."
+        },
         code: {
           type: "string",
           description:
-            "Async JavaScript function body to execute (top-level `await` and `return` are supported). Example: `const hits = await grep({ query: 'TODO', path: 'src' }); return hits.matches.slice(0, 20);`"
+            "Async JavaScript/TypeScript function body to execute (top-level `await` and `return` supported)."
         },
         cwd: {
           type: "string",
           description: "Optional workspace directory override (defaults to active workspace root)."
+        },
+        dryRun: {
+          type: "boolean",
+          description:
+            "If true, stages `write`/`edit`/`multiEdit` on an in-memory overlay without modifying disk and returns a unified diff preview."
+        },
+        rollbackOnError: {
+          type: "boolean",
+          description:
+            "Automatically restore modified/created files if the script throws an unhandled error (defaults to config `atomicTransactions`, true)."
         },
         timeoutMs: {
           type: "integer",
@@ -54,6 +80,11 @@ const TOOLS_SPEC = [
   },
   {
     name: "search",
+    annotations: {
+      title: "CodeMode Tool Catalog",
+      readOnlyHint: true,
+      openWorldHint: false
+    },
     description:
       "Discover available built-in CodeMode tools and connected upstream MCP server tools along with their generated TypeScript call signatures.",
     inputSchema: {
@@ -68,6 +99,10 @@ const TOOLS_SPEC = [
           enum: ["all", "builtin", "mcp"],
           description: "Filter by tool source (`all`, `builtin`, or `mcp`). Defaults to `all`."
         },
+        refresh: {
+          type: "boolean",
+          description: "Bypass cached MCP tool schemas and re-query upstream servers."
+        },
         cwd: {
           type: "string",
           description: "Optional workspace root path used to discover `.agents/mcp_config.json`."
@@ -78,20 +113,31 @@ const TOOLS_SPEC = [
   },
   {
     name: "configure",
+    annotations: {
+      title: "CodeMode Configure & Stats",
+      readOnlyHint: false,
+      openWorldHint: false
+    },
     description:
-      "Inspect or update CodeMode runtime settings, including enforcement mode (`strict` blocks direct non-CodeMode tool calls via PreToolUse hook, `smart` allows single calls and hints on streaks, `off` disables hook gating) and session `state` reset.",
+      "Inspect or update CodeMode runtime settings (`mode`: `hybrid`, `strict`, `smart`, `off`), reset session `state`, or view cumulative token/context savings telemetry (`stats: true`).",
     inputSchema: {
       type: "object",
       properties: {
         mode: {
           type: "string",
-          enum: ["smart", "strict", "off"],
-          description: "Set enforcement mode (`smart`, `strict`, or `off`)."
+          enum: ["hybrid", "smart", "strict", "off"],
+          description:
+            "Set enforcement mode (`hybrid` permits 1 fast-path read then enforces batching; `strict` gates all raw calls; `smart` nudges on streaks; `off` disables hooks)."
         },
         scope: {
           type: "string",
           enum: ["workspace", "global"],
-          description: "Where to persist configuration updates (`workspace` -> `.agents/codemode.json`, `global` -> `~/.gemini/config/codemode.json`)."
+          description:
+            "Where to persist configuration updates (`workspace` -> `.agents/codemode.json`, `global` -> `~/.gemini/config/codemode.json`)."
+        },
+        hybridReadBudget: {
+          type: "integer",
+          description: "Direct read-only calls permitted per turn in `hybrid` mode (0..10)."
         },
         timeoutMs: {
           type: "integer",
@@ -104,6 +150,22 @@ const TOOLS_SPEC = [
         allowOutsideWorkspace: {
           type: "boolean",
           description: "Allow write/edit/shell outside the active workspace root."
+        },
+        atomicTransactions: {
+          type: "boolean",
+          description: "Enable automatic file rollback when an `execute` script throws."
+        },
+        compactOutput: {
+          type: "boolean",
+          description: "Enable compact output serialization and repetitive trace collapsing."
+        },
+        stats: {
+          type: "boolean",
+          description: "Include cumulative context/token savings telemetry in the response."
+        },
+        resetStats: {
+          type: "boolean",
+          description: "Reset cumulative savings telemetry counters."
         },
         resetState: {
           type: "boolean",
@@ -139,6 +201,19 @@ function sendError(id, code, message) {
   sendMessage({ jsonrpc: "2.0", id, error: { code, message } });
 }
 
+function sendProgressNotification(progressToken, progress, message) {
+  if (progressToken === undefined || progressToken === null) return;
+  sendMessage({
+    jsonrpc: "2.0",
+    method: "notifications/progress",
+    params: {
+      progressToken,
+      progress,
+      message
+    }
+  });
+}
+
 async function handleRpc(msg) {
   if (!msg || typeof msg !== "object") return;
   const { id, method, params } = msg;
@@ -160,7 +235,7 @@ async function handleRpc(msg) {
         },
         serverInfo: {
           name: "codemode",
-          version: "1.0.0"
+          version: "1.4.0"
         }
       });
       return;
@@ -189,13 +264,21 @@ async function handleRpc(msg) {
     if (method === "tools/call") {
       const toolName = params?.name;
       const toolArgs = params?.arguments || {};
+      const progressToken = params?._meta?.progressToken;
 
       if (toolName === "execute") {
         const out = await engine.execute({
+          title: toolArgs.title,
+          files: toolArgs.files,
           code: toolArgs.code,
           cwd: toolArgs.cwd,
+          dryRun: toolArgs.dryRun,
+          rollbackOnError: toolArgs.rollbackOnError,
           timeoutMs: toolArgs.timeoutMs,
-          maxToolCalls: toolArgs.maxToolCalls
+          maxToolCalls: toolArgs.maxToolCalls,
+          onProgress: progressToken !== undefined
+            ? ({ progress, message }) => sendProgressNotification(progressToken, progress, message)
+            : undefined
         });
         sendResult(id, {
           content: [{ type: "text", text: out.formatted }],
@@ -208,7 +291,8 @@ async function handleRpc(msg) {
         const found = await engine.searchTools({
           query: toolArgs.query,
           namespace: toolArgs.namespace,
-          workspaceRoot: toolArgs.cwd
+          workspaceRoot: toolArgs.cwd,
+          refresh: Boolean(toolArgs.refresh)
         });
         const lines = found.tools.map(
           (t) => `- ${t.path}: ${t.signature}\n  ${t.description}`
@@ -226,7 +310,15 @@ async function handleRpc(msg) {
 
       if (toolName === "configure") {
         const updates = {};
-        for (const k of ["mode", "timeoutMs", "maxToolCalls", "allowOutsideWorkspace"]) {
+        for (const k of [
+          "mode",
+          "hybridReadBudget",
+          "timeoutMs",
+          "maxToolCalls",
+          "allowOutsideWorkspace",
+          "atomicTransactions",
+          "compactOutput"
+        ]) {
           if (toolArgs[k] !== undefined) updates[k] = toolArgs[k];
         }
         let savedInfo = null;
@@ -240,21 +332,24 @@ async function handleRpc(msg) {
         if (toolArgs.resetState) {
           engine.resetState();
         }
+        if (toolArgs.resetStats) {
+          engine.resetStats();
+        }
         const current = loadConfig({ workspaceRoot: toolArgs.cwd, dataDir });
+        const payloadOut = {
+          activeConfig: current.config,
+          paths: current.paths,
+          saved: savedInfo,
+          stateReset: Boolean(toolArgs.resetState)
+        };
+        if (toolArgs.stats !== false) {
+          payloadOut.telemetry = engine.getStats();
+        }
         sendResult(id, {
           content: [
             {
               type: "text",
-              text: JSON.stringify(
-                {
-                  activeConfig: current.config,
-                  paths: current.paths,
-                  saved: savedInfo,
-                  stateReset: Boolean(toolArgs.resetState)
-                },
-                null,
-                2
-              )
+              text: JSON.stringify(payloadOut, null, 2)
             }
           ],
           isError: false

@@ -2,7 +2,8 @@ import moduleBuiltin from "node:module";
 
 /**
  * Strips TypeScript type syntax from a script body so LLM-authored scripts
- * containing type annotations (`: string`, `interface Foo {}`, `type Bar = ...`, `as const`)
+ * containing type annotations (`: string`, `interface Foo {}`, `type Bar = ...`,
+ * `as const`, `satisfies Foo`, template interpolations `${x as string}`)
  * run cleanly in Node.js 18+ without external dependencies.
  * Uses native `module.stripTypeScriptTypes` automatically on Node >= 22.6.
  */
@@ -28,8 +29,63 @@ export function stripTypeScript(source) {
   return fallbackStripTypeScript(source);
 }
 
+function stripTemplateInterpolations(tplLiteral) {
+  // Recursively strip TypeScript inside `${ ... }` spans while keeping static template chunks intact
+  let out = "`";
+  let i = 1;
+  const end = tplLiteral.length - 1; // assuming closing backtick
+  const hasClosing = tplLiteral.endsWith("`") && tplLiteral.length >= 2;
+  const limit = hasClosing ? end : tplLiteral.length;
+
+  while (i < limit) {
+    if (tplLiteral[i] === "\\") {
+      out += tplLiteral.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (tplLiteral[i] === "$" && tplLiteral[i + 1] === "{") {
+      let j = i + 2;
+      let depth = 1;
+      while (j < limit && depth > 0) {
+        const ch = tplLiteral[j];
+        if (ch === "\\") {
+          j += 2;
+          continue;
+        }
+        if (ch === "'" || ch === '"' || ch === "`") {
+          const q = ch;
+          j++;
+          while (j < limit) {
+            if (tplLiteral[j] === "\\") {
+              j += 2;
+              continue;
+            }
+            if (tplLiteral[j] === q) {
+              j++;
+              break;
+            }
+            j++;
+          }
+          continue;
+        }
+        if (ch === "{") depth++;
+        else if (ch === "}") depth--;
+        j++;
+      }
+      const exprBody = tplLiteral.slice(i + 2, j - 1);
+      out += "${" + fallbackStripTypeScript(exprBody) + "}";
+      i = j;
+      continue;
+    }
+    out += tplLiteral[i];
+    i++;
+  }
+
+  if (hasClosing) out += "`";
+  return out;
+}
+
 function fallbackStripTypeScript(code) {
-  // Mask string literals, template string static spans, and comments first so regexes never touch content inside literals.
   const placeholders = [];
   let masked = "";
   let i = 0;
@@ -83,16 +139,18 @@ function fallbackStripTypeScript(code) {
       continue;
     }
 
-    // Template literal (preserve whole literal if no interpolation, or stash chunks)
+    // Template literal (recursively strip TS inside `${...}` before stashing)
     if (ch === "`") {
       let j = i + 1;
       let depth = 0;
+      let hasInterp = false;
       while (j < n) {
         if (code[j] === "\\") {
           j += 2;
           continue;
         }
         if (code[j] === "$" && code[j + 1] === "{") {
+          hasInterp = true;
           depth++;
           j += 2;
           continue;
@@ -113,7 +171,8 @@ function fallbackStripTypeScript(code) {
         }
         j++;
       }
-      masked += stash(code.slice(i, j));
+      const rawTpl = code.slice(i, j);
+      masked += stash(hasInterp ? stripTemplateInterpolations(rawTpl) : rawTpl);
       i = j;
       continue;
     }
@@ -123,28 +182,50 @@ function fallbackStripTypeScript(code) {
   }
 
   // 1. Strip standalone `interface Name { ... }` blocks
-  masked = stripBalancedKeywordBlocks(masked, /\b(?:export\s+)?interface\s+[A-Za-z_$][\w$]*(?:\s*<[^>{]*>)?\s*(?:extends\s+[^{]+)?\{/g);
+  masked = stripBalancedKeywordBlocks(
+    masked,
+    /\b(?:export\s+)?interface\s+[A-Za-z_$][\w$]*(?:\s*<[^>{]*>)?\s*(?:extends\s+[^{]+)?\{/g
+  );
 
-  // 2. Strip standalone `type Name = ...;` declarations
-  masked = masked.replace(/^[ \t]*(?:export\s+)?type\s+[A-Za-z_$][\w$]*(?:<[^>=]*>)?\s*=\s*[^;\n]+;?[ \t]*$/gm, "");
-
-  // 3. Strip `as const` and simple `as TypeName` casts
-  masked = masked.replace(/\bas\s+const\b/g, "");
-  masked = masked.replace(/\bas\s+(?:any|unknown|never|string|number|boolean|Record<[^>]+>|Array<[^>]+>|[A-Z][\w$]*(?:\[\])?)\b/g, "");
-
-  // 4. Strip variable declarations' type annotations: `const x: Type =` -> `const x =`
+  // 2. Strip standalone `type Name = ...;` declarations (single-line and object-type blocks)
+  masked = stripBalancedKeywordBlocks(
+    masked,
+    /^[ \t]*(?:export\s+)?type\s+[A-Za-z_$][\w$]*(?:<[^>=]*>)?\s*=\s*\{/gm,
+    true
+  );
   masked = masked.replace(
-    /\b(const|let|var)\s+([A-Za-z_$][\w$]*)\s*:\s*(?:[A-Za-z_$][\w$.<>[\]|&\s]*?)(?=\s*=)/g,
+    /^[ \t]*(?:export\s+)?type\s+[A-Za-z_$][\w$]*(?:<[^>=]*>)?\s*=\s*[^;\n]+;?[ \t]*$/gm,
+    ""
+  );
+
+  // 3. Strip `as const`, `satisfies Type`, and chained `as unknown as Type` casts
+  const typeExprPattern =
+    "(?:any|unknown|never|string|number|boolean|object|void|null|undefined|Record<[^>]+>|Array<[^>]+>|Promise<[^>]+>|Partial<[^>]+>|Readonly<[^>]+>|[A-Z][\\w$]*(?:<[^>]+>)?(?:\\[\\])*)";
+  const castRe = new RegExp(`\\b(?:as|satisfies)\\s+${typeExprPattern}\\b`, "g");
+  masked = masked.replace(/\bas\s+const\b/g, "");
+  // Run twice to peel chained `as unknown as TargetType`
+  masked = masked.replace(castRe, "");
+  masked = masked.replace(castRe, "");
+
+  // 4. Strip explicit generic type arguments on function calls: `fn<MyType>(...)`
+  masked = masked.replace(
+    /\b([A-Za-z_$][\w$]*)\s*<(?:string|number|boolean|any|unknown|Record<[^>]+>|Array<[^>]+>|[A-Z][\w$]*(?:\[\])?)(?:\s*,\s*(?:string|number|boolean|any|unknown|[A-Z][\w$]*(?:\[\])?))*>\s*(?=\()/g,
+    "$1"
+  );
+
+  // 5. Strip variable declarations' type annotations: `const x: Type =` -> `const x =`
+  masked = masked.replace(
+    /\b(const|let|var)\s+([A-Za-z_$][\w$]*|\{[^{}=]+\}|\[[^[\]=]+\])\s*:\s*(?:[A-Za-z_$][\w$.<>[\]|&\s]*|\{[^{}=]*\})(?=\s*=)/g,
     "$1 $2"
   );
 
-  // 5. Strip simple parameter & arrow return annotations: `(x: string, y?: number): Promise<void> =>`
+  // 6. Strip parameter & function/arrow return annotations
   masked = masked.replace(
-    /(\([^{};=\n]*?\))\s*:\s*[A-Za-z_$][\w$.<>[\]|&\s]*?(?=\s*(?:=>|\{))/g,
+    /(\([^{};=\n]*?\))\s*:\s*[A-Za-z_$][\w$.<>[\]|&\s]*(?=\s*(?:=>|\{))/g,
     "$1"
   );
   masked = masked.replace(
-    /([,(]\s*[A-Za-z_$][\w$]*)\??\s*:\s*(?:string|number|boolean|any|unknown|void|never|object|Record<[^,)>]+>|Array<[^,)>]+>|[A-Z][\w$]*(?:<[^,)>]+>)?)(?:\[\])*(?=\s*[,)=])/g,
+    /([,(]\s*(?:[A-Za-z_$][\w$]*|\{[^{}:]+\}))\??\s*:\s*(?:string|number|boolean|any|unknown|void|never|object|Record<[^,)>]+>|Array<[^,)>]+>|Promise<[^,)>]+>|[A-Z][\w$]*(?:<[^,)>]+>)?)(?:\[\])*(?=\s*[,)=])/g,
     "$1"
   );
 
@@ -152,7 +233,7 @@ function fallbackStripTypeScript(code) {
   return masked.replace(/\x00__CM_LIT_(\d+)__\x00/g, (_, idx) => placeholders[Number(idx)]);
 }
 
-function stripBalancedKeywordBlocks(text, headerRegex) {
+function stripBalancedKeywordBlocks(text, headerRegex, swallowTrailingSemi = false) {
   let out = "";
   let lastIndex = 0;
   headerRegex.lastIndex = 0;
@@ -165,6 +246,10 @@ function stripBalancedKeywordBlocks(text, headerRegex) {
       if (text[idx] === "{") depth++;
       else if (text[idx] === "}") depth--;
       idx++;
+    }
+    if (swallowTrailingSemi) {
+      while (idx < text.length && (text[idx] === " " || text[idx] === "\t")) idx++;
+      if (text[idx] === ";") idx++;
     }
     lastIndex = idx;
     headerRegex.lastIndex = idx;

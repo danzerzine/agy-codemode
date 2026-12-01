@@ -2,54 +2,77 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+export const VALID_MODES = new Set(["hybrid", "strict", "smart", "off"]);
+
 export const DEFAULT_CONFIG = Object.freeze({
-  mode: "strict", // "strict" | "smart" | "off"
+  mode: "hybrid", // "hybrid" | "strict" | "smart" | "off"
+  hybridReadBudget: 1, // Direct read-only calls permitted per turn before gating in "hybrid" mode
   timeoutMs: 60_000,
   maxToolCalls: 200,
   maxOutputBytes: 102_400,
   maxStateBytes: 1_048_576,
   allowOutsideWorkspace: false,
   strictBlockMcp: true,
-  streakThreshold: 2
+  streakThreshold: 2,
+  compactOutput: true,
+  atomicTransactions: true,
+  enableFileCache: true,
+  mcpIdleTimeoutMs: 300_000,
+  autoAnnotateDesktopTitle: true
 });
 
-export function getLastWorkspaceHintPath() {
-  return path.join(os.tmpdir(), "antigravity-codemode-streaks", "last-workspace.json");
+export function getRuntimeTempDir() {
+  return path.join(os.tmpdir(), "antigravity-codemode-streaks");
 }
 
-export function recordLastWorkspaceHint(wsPath) {
+export function getLastWorkspaceHintPath() {
+  return path.join(getRuntimeTempDir(), "last-workspace.json");
+}
+
+export function recordLastWorkspaceHint(wsPath, conversationId = null) {
   if (!wsPath || typeof wsPath !== "string") return;
   try {
     const fp = getLastWorkspaceHintPath();
     fs.mkdirSync(path.dirname(fp), { recursive: true });
-    fs.writeFileSync(
-      fp,
-      JSON.stringify({ workspaceRoot: path.resolve(wsPath), updatedAt: Date.now() }),
-      "utf8"
-    );
+    let prev = {};
+    try {
+      if (fs.existsSync(fp)) prev = JSON.parse(fs.readFileSync(fp, "utf8")) || {};
+    } catch {
+      prev = {};
+    }
+    const payload = {
+      workspaceRoot: path.resolve(wsPath),
+      conversationId: conversationId || prev.conversationId || "default",
+      updatedAt: Date.now()
+    };
+    fs.writeFileSync(fp, JSON.stringify(payload), "utf8");
   } catch {
     // ignore tmpdir errors
   }
 }
 
-function readLastWorkspaceHint() {
+export function readLastSessionHint() {
   try {
     const fp = getLastWorkspaceHintPath();
     if (!fs.existsSync(fp)) return null;
     const data = JSON.parse(fs.readFileSync(fp, "utf8"));
-    // Use hint if fresh (within last 12 hours) and directory exists
-    if (
-      data?.workspaceRoot &&
-      typeof data.workspaceRoot === "string" &&
-      Date.now() - Number(data.updatedAt || 0) < 12 * 3600 * 1000 &&
-      fs.existsSync(data.workspaceRoot)
-    ) {
-      return path.resolve(data.workspaceRoot);
+    if (Date.now() - Number(data?.updatedAt || 0) < 12 * 3600 * 1000) {
+      return {
+        workspaceRoot:
+          data?.workspaceRoot && fs.existsSync(data.workspaceRoot)
+            ? path.resolve(data.workspaceRoot)
+            : null,
+        conversationId: typeof data?.conversationId === "string" ? data.conversationId : "default"
+      };
     }
   } catch {
     // ignore
   }
   return null;
+}
+
+function readLastWorkspaceHint() {
+  return readLastSessionHint()?.workspaceRoot || null;
 }
 
 export function resolveWorkspaceRoot(explicitCwd, workspacePaths) {
@@ -84,6 +107,12 @@ export function getGlobalConfigPath() {
   return path.join(home, ".gemini", "config", "codemode.json");
 }
 
+export function getDefaultPluginDataDir() {
+  if (process.env.PLUGIN_DATA) return path.resolve(process.env.PLUGIN_DATA);
+  const home = process.env.HOME || process.env.USERPROFILE || os.homedir();
+  return path.join(home, ".gemini", "config", "plugin-data", "codemode");
+}
+
 export function getWorkspaceConfigPath(workspaceRoot) {
   return path.join(workspaceRoot, ".agents", "codemode.json");
 }
@@ -116,9 +145,13 @@ export function loadConfig({ workspaceRoot, dataDir } = {}) {
     ...wsCfg
   };
 
+  if (!VALID_MODES.has(merged.mode)) {
+    merged.mode = DEFAULT_CONFIG.mode;
+  }
+
   if (process.env.CODEMODE_MODE) {
     const envMode = process.env.CODEMODE_MODE.trim().toLowerCase();
-    if (["smart", "strict", "off"].includes(envMode)) {
+    if (VALID_MODES.has(envMode)) {
       merged.mode = envMode;
     }
   }
@@ -158,10 +191,15 @@ export function saveConfig(updates, { scope = "workspace", workspaceRoot, dataDi
   const next = { ...existing };
 
   if (updates.mode !== undefined) {
-    if (!["smart", "strict", "off"].includes(updates.mode)) {
-      throw new Error(`Invalid mode "${updates.mode}". Expected "smart", "strict", or "off".`);
+    if (!VALID_MODES.has(updates.mode)) {
+      throw new Error(
+        `Invalid mode "${updates.mode}". Expected "hybrid", "strict", "smart", or "off".`
+      );
     }
     next.mode = updates.mode;
+  }
+  if (typeof updates.hybridReadBudget === "number" && updates.hybridReadBudget >= 0 && updates.hybridReadBudget <= 10) {
+    next.hybridReadBudget = Math.floor(updates.hybridReadBudget);
   }
   if (typeof updates.timeoutMs === "number" && updates.timeoutMs >= 1000 && updates.timeoutMs <= 300_000) {
     next.timeoutMs = Math.floor(updates.timeoutMs);
@@ -172,11 +210,20 @@ export function saveConfig(updates, { scope = "workspace", workspaceRoot, dataDi
   if (typeof updates.maxOutputBytes === "number" && updates.maxOutputBytes >= 1024 && updates.maxOutputBytes <= 4_194_304) {
     next.maxOutputBytes = Math.floor(updates.maxOutputBytes);
   }
-  if (typeof updates.allowOutsideWorkspace === "boolean") {
-    next.allowOutsideWorkspace = updates.allowOutsideWorkspace;
+  if (typeof updates.mcpIdleTimeoutMs === "number" && updates.mcpIdleTimeoutMs >= 5000 && updates.mcpIdleTimeoutMs <= 3_600_000) {
+    next.mcpIdleTimeoutMs = Math.floor(updates.mcpIdleTimeoutMs);
   }
-  if (typeof updates.strictBlockMcp === "boolean") {
-    next.strictBlockMcp = updates.strictBlockMcp;
+  for (const boolKey of [
+    "allowOutsideWorkspace",
+    "strictBlockMcp",
+    "compactOutput",
+    "atomicTransactions",
+    "enableFileCache",
+    "autoAnnotateDesktopTitle"
+  ]) {
+    if (typeof updates[boolKey] === "boolean") {
+      next[boolKey] = updates[boolKey];
+    }
   }
 
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });
