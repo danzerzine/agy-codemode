@@ -584,6 +584,10 @@ export class CodeModeEngine {
           const sepIdx = target.indexOf("::");
           const srv = target.slice(0, sepIdx);
           const tl = target.slice(sepIdx + 2);
+          if (dryRun) {
+            builtins.activity.mcpCalls.push(`[skipped dryRun] ${srv}.${tl}`);
+            return JSON.stringify({ value: { skippedInDryRun: true, text: "[dryRun] Upstream MCP call skipped." } });
+          }
           builtins.activity.mcpCalls.push(`${srv}.${tl}`);
           const value = await this.mcpBridge.call(srv, tl, args, pushTrace, handleStepProgress);
           if (value?.text) {
@@ -759,6 +763,7 @@ ${jsBody}
     } catch (runtimeErr) {
       clearTimeout(timerId);
       aborted = true;
+      builtins.journal.aborted = true;
 
       let rolledBackFiles = [];
       if (shouldRollbackOnError && !dryRun) {

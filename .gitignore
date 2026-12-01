@@ -6,3 +6,5 @@ telemetry.json
 mcp-catalog-cache.json
 live-activity.jsonl
 session-state*.json
+.env
+.env.*

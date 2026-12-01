@@ -273,6 +273,8 @@ export class TransactionJournal {
     this.dryRun = Boolean(dryRun);
     this.snapshots = new Map(); // absPath -> { existed, buffer, text, mode }
     this.overlay = new Map(); // absPath -> string | null (used when dryRun === true, or tracks latest text)
+    this.writtenBuffers = new Map(); // absPath -> Buffer last written by this journal
+    this.aborted = false;
   }
 
   async captureBeforeWrite(absPath) {
@@ -286,13 +288,17 @@ export class TransactionJournal {
         text: buf.toString("utf8"),
         mode: st.mode
       });
-    } catch {
-      this.snapshots.set(absPath, {
-        existed: false,
-        buffer: null,
-        text: null,
-        mode: undefined
-      });
+    } catch (err) {
+      if (err && err.code === "ENOENT") {
+        this.snapshots.set(absPath, {
+          existed: false,
+          buffer: null,
+          text: null,
+          mode: undefined
+        });
+        return;
+      }
+      throw err;
     }
   }
 
@@ -314,21 +320,39 @@ export class TransactionJournal {
   }
 
   async writeUtf8(absPath, strContent) {
+    if (this.aborted) {
+      throw new Error("Transaction aborted; write rejected.");
+    }
     await this.captureBeforeWrite(absPath);
+    if (this.aborted) {
+      throw new Error("Transaction aborted; write rejected.");
+    }
     this.overlay.set(absPath, strContent);
     if (this.dryRun) {
       return;
     }
     const snap = this.snapshots.get(absPath);
-    await writeAtomic(absPath, strContent, snap?.mode);
+    const buf = Buffer.from(strContent, "utf8");
+    await writeAtomic(absPath, buf, snap?.mode);
+    this.writtenBuffers.set(absPath, buf);
   }
 
   async rollback() {
-    if (this.dryRun || this.snapshots.size === 0) return [];
+    if (this.dryRun || this.writtenBuffers.size === 0) return [];
     const rolledBack = [];
-    const entries = [...this.snapshots.entries()].reverse();
-    for (const [absPath, snap] of entries) {
+    const entries = [...this.writtenBuffers.entries()].reverse();
+    for (const [absPath, writtenBuf] of entries) {
+      const snap = this.snapshots.get(absPath);
+      if (!snap) continue;
       try {
+        // Skip rollback if an external writer modified the file after our write
+        if (fs.existsSync(absPath)) {
+          const currentBuf = await fsp.readFile(absPath);
+          if (!currentBuf.equals(writtenBuf)) {
+            rolledBack.push(`[conflict: ${relDisplay(absPath, this.workspaceRoot)}]`);
+            continue;
+          }
+        }
         if (snap.existed && snap.buffer !== null) {
           await writeAtomic(absPath, snap.buffer, snap.mode);
         } else if (!snap.existed && fs.existsSync(absPath)) {
@@ -598,7 +622,10 @@ export function createBuiltinTools({
             break;
           }
         }
-        if (ok) trailingMatches.push(i);
+        if (ok) {
+          trailingMatches.push(i);
+          i += Math.max(0, needleLines.length - 1);
+        }
       }
 
       if (trailingMatches.length === 1 || (trailingMatches.length > 1 && replaceAll)) {
@@ -1190,14 +1217,14 @@ export function createBuiltinTools({
     });
     notifyProgress(`shell: ${previewValue(command, 42)}`);
 
-    if (dryRun && !opts.allowInDryRun) {
+    if (dryRun) {
       activity.commands.push(`[skipped dryRun] ${previewValue(command, 36)}`);
       return {
         ok: true,
         skippedInDryRun: true,
         exitCode: 0,
         timedOut: false,
-        stdout: "[dryRun] Shell command skipped. Pass allowInDryRun: true if read-only.",
+        stdout: "[dryRun] Shell command skipped to guarantee zero side effects.",
         stderr: ""
       };
     }

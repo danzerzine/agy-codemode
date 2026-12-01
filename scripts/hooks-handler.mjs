@@ -323,12 +323,26 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
       emitJson({ decision: "allow" });
     }
 
+    // Allow Antigravity artifact writes (codemode_runtime cannot attach ArtifactMetadata)
+    if ((toolName === "write_file" || toolName === "edit_file") && toolArgs && toolArgs.ArtifactMetadata) {
+      emitJson({ decision: "allow" });
+    }
+
     // 2. Hybrid mode: allow up to `hybridReadBudget` (default 1) fast-path read calls without penalty,
     // while immediately gating mutating tools and multi-read chains into `execute`!
     if (config.mode === "hybrid" && isWrappedTool(toolName, config.strictBlockMcp)) {
       const isReadOnlyTool = READ_ONLY_BUILTIN_TOOLS.has(toolName);
       if (isReadOnlyTool) {
         if (tracker.mcpUnavailableSubagent || hasExplicitReadOnlySubagentMarker(payload)) {
+          if (!tracker.mcpUnavailableSubagent) {
+            tracker.mcpUnavailableSubagent = true;
+            writeTracker(convId, tracker);
+          }
+          emitJson({ decision: "allow" });
+        }
+        if (!tracker.hasUsedCodemode && tracker.strictReadDenials >= 1) {
+          tracker.mcpUnavailableSubagent = true;
+          writeTracker(convId, tracker);
           emitJson({ decision: "allow" });
         }
         const budget = Number(config.hybridReadBudget ?? 1);
@@ -336,6 +350,10 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
           tracker.hybridReadsUsed = (tracker.hybridReadsUsed || 0) + 1;
           writeTracker(convId, tracker);
           emitJson({ decision: "allow" });
+        }
+        if (!tracker.hasUsedCodemode) {
+          tracker.strictReadDenials = (tracker.strictReadDenials || 0) + 1;
+          writeTracker(convId, tracker);
         }
       }
 
