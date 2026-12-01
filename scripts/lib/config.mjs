@@ -9,7 +9,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   hybridReadBudget: 1, // Direct read-only calls permitted per turn before gating in "hybrid" mode
   timeoutMs: 60_000,
   maxToolCalls: 200,
-  maxOutputBytes: 102_400,
+  maxOutputBytes: 32_768,
   maxStateBytes: 1_048_576,
   allowOutsideWorkspace: false,
   strictBlockMcp: true,

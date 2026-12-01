@@ -1,6 +1,6 @@
 <div align="center">
   <img src="assets/logo.svg" width="96" height="96" alt="agy-codemode logo" />
-  <h1>agy-codemode v1.4.1</h1>
+  <h1>agy-codemode v1.5.0</h1>
   <p><strong>CodeMode plugin for Google Antigravity</strong> — batch workspace, Git, shell, and MCP calls into one atomic JavaScript/TypeScript turn with clear semantic Desktop UI labels.</p>
 
   <p>
@@ -11,7 +11,7 @@
     <a href="CHANGELOG.md">Changelog</a>
   </p>
 
-  <p><code>Antigravity Plugin v1.4.1</code> · <code>Node.js 18+</code> · <code>0 Dependencies</code> · <code>MIT</code></p>
+  <p><code>Antigravity Plugin v1.5.0</code> · <code>Node.js 18+</code> · <code>0 Dependencies</code> · <code>MIT</code></p>
 </div>
 
 ---

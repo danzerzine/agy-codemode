@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
@@ -259,8 +260,8 @@ function serializeSmartResult(val, compactOutput) {
           const inner = v.map((x) => `    ${JSON.stringify(x)}`).join(",\n");
           return `  ${JSON.stringify(k)}: [\n${inner}\n  ]`;
         }
-        const sub = JSON.stringify(v, null, 2);
-        return `  ${JSON.stringify(k)}: ${sub ? sub.replace(/\n/g, "\n  ") : "null"}`;
+        const sub = JSON.stringify(v);
+        return `  ${JSON.stringify(k)}: ${sub ?? "null"}`;
       });
       return `{\n${formattedProps.join(",\n")}\n}`;
     }
@@ -282,9 +283,14 @@ export class CodeModeEngine {
     return this.dataDir || getDefaultPluginDataDir();
   }
 
-  _resolveSessionId(explicitSessionId) {
+  _resolveSessionId(explicitSessionId, workspaceRoot = null) {
     if (explicitSessionId) return sanitizeSessionId(explicitSessionId);
     const hint = readLastSessionHint();
+    const resolvedWs = workspaceRoot ? path.resolve(workspaceRoot) : null;
+    if (resolvedWs && hint?.workspaceRoot && path.resolve(hint.workspaceRoot) !== resolvedWs) {
+      const wsHash = crypto.createHash("sha1").update(resolvedWs).digest("hex").slice(0, 12);
+      return `ws-${wsHash}`;
+    }
     return sanitizeSessionId(hint?.conversationId || "default");
   }
 
@@ -494,7 +500,7 @@ export class CodeModeEngine {
     }
 
     const { config, paths } = loadConfig({ workspaceRoot: cwd, dataDir: this.dataDir });
-    const resolvedSessionId = this._resolveSessionId(sessionId);
+    const resolvedSessionId = this._resolveSessionId(sessionId, paths.workspaceRoot);
     const currentSessionState = this._getSessionState(resolvedSessionId);
     const fileCache = this._getFileCache(resolvedSessionId, config.enableFileCache);
     const shouldRollbackOnError = rollbackOnError ?? config.atomicTransactions;
@@ -594,11 +600,6 @@ export class CodeModeEngine {
           }
 
           if (kind === "mcp") {
-            if (readOnly) {
-              throw new Error(
-                "Upstream MCP calls are disabled in read-only `inspect` mode. Use `execute` to call upstream MCP tools."
-              );
-            }
             if (!this.mcpBridge) {
               throw new Error("MCP bridge is not initialized.");
             }
@@ -610,7 +611,7 @@ export class CodeModeEngine {
               return JSON.stringify({ value: { skippedInDryRun: true, text: "[dryRun] Upstream MCP call skipped." } });
             }
           builtins.activity.mcpCalls.push(`${srv}.${tl}`);
-          const value = await this.mcpBridge.call(srv, tl, args, pushTrace, handleStepProgress);
+          const value = await this.mcpBridge.call(srv, tl, args, pushTrace, handleStepProgress, { readOnly });
           if (value?.text) {
             builtins.activity.sandboxBytes += Buffer.byteLength(value.text, "utf8");
           }
@@ -881,11 +882,12 @@ function formatExecutionOutput({
 
   if (trace.length > 0) {
     const compactedTrace = compactOutput ? compressTraceLines(trace) : trace;
+    const maxTraceLines = compactOutput && !error ? 8 : 55;
     const cappedTrace =
-      compactedTrace.length > 60
+      compactedTrace.length > maxTraceLines
         ? [
-            ...compactedTrace.slice(0, 55),
-            `... (+${compactedTrace.length - 55} more trace lines)`
+            ...compactedTrace.slice(0, maxTraceLines),
+            `... (+${compactedTrace.length - maxTraceLines} more)`
           ]
         : compactedTrace;
     sections.push(cappedTrace.map((line) => `> ${line}`).join("\n"));

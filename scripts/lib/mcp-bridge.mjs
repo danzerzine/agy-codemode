@@ -235,7 +235,7 @@ class StdioMcpClient {
     await this.request("initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
-      clientInfo: { name: "antigravity-codemode-bridge", version: "1.4.1" }
+      clientInfo: { name: "antigravity-codemode-bridge", version: "1.5.0" }
     });
     this.notify("notifications/initialized", {});
   }
@@ -332,8 +332,15 @@ class StdioMcpClient {
 
   async listTools() {
     await this.connect();
-    const res = await this.request("tools/list", {});
-    return Array.isArray(res?.tools) ? res.tools : [];
+    const all = [];
+    let cursor = undefined;
+    for (let page = 0; page < 20; page++) {
+      const res = await this.request("tools/list", cursor ? { cursor } : {});
+      if (Array.isArray(res?.tools)) all.push(...res.tools);
+      if (!res?.nextCursor || res.nextCursor === cursor) break;
+      cursor = res.nextCursor;
+    }
+    return all;
   }
 
   async callTool(name, args) {
@@ -376,7 +383,7 @@ class HttpMcpClient {
     const headers = {
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
-      "User-Agent": "Antigravity-CodeMode/1.4"
+      "User-Agent": "Antigravity-CodeMode/1.5"
     };
     if (this.spec.headers && typeof this.spec.headers === "object") {
       for (const [k, v] of Object.entries(this.spec.headers)) {
@@ -441,7 +448,7 @@ class HttpMcpClient {
     await this._rpc("initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
-      clientInfo: { name: "antigravity-codemode-bridge", version: "1.4.1" }
+      clientInfo: { name: "antigravity-codemode-bridge", version: "1.5.0" }
     });
     await this._rpc("notifications/initialized", {}, true).catch(() => {});
     this.initialized = true;
@@ -449,8 +456,15 @@ class HttpMcpClient {
 
   async listTools() {
     await this.ensureInitialized();
-    const res = await this._rpc("tools/list", {});
-    return Array.isArray(res?.tools) ? res.tools : [];
+    const all = [];
+    let cursor = undefined;
+    for (let page = 0; page < 20; page++) {
+      const res = await this._rpc("tools/list", cursor ? { cursor } : {});
+      if (Array.isArray(res?.tools)) all.push(...res.tools);
+      if (!res?.nextCursor || res.nextCursor === cursor) break;
+      cursor = res.nextCursor;
+    }
+    return all;
   }
 
   async callTool(name, args) {
@@ -586,13 +600,16 @@ export class McpBridge {
 
   _getClient(serverName, spec, poolKey = serverName) {
     if (this.clients.has(poolKey)) {
-      return this.clients.get(poolKey);
+      const existing = this.clients.get(poolKey);
+      this.clients.delete(poolKey);
+      this.clients.set(poolKey, existing);
+      return existing;
     }
-    // Cap concurrent per-worktree instances for the same server at 3 to avoid RAM bloat
+    // Cap concurrent per-worktree instances for the same server at 8 (supports orchestrator + parallel /swarm workers)
     const sameServerKeys = [...this.clients.keys()].filter(
       (k) => k === serverName || k.startsWith(`${serverName}::`)
     );
-    if (sameServerKeys.length >= 3) {
+    if (sameServerKeys.length >= 8) {
       const oldestKey = sameServerKeys[0];
       this.clients.get(oldestKey)?.close();
       this.clients.delete(oldestKey);
@@ -709,7 +726,7 @@ export class McpBridge {
         tool: t.name,
         namespace: "mcp",
         description: t.description || `MCP tool ${t.name} on ${serverKey}`,
-        signature: `${jsTool}(args: ${inputTs}): Promise<{ text: string; structured: unknown; isError: boolean }>`
+        signature: `${jsTool}(args: ${inputTs}): Promise<{ text: string; structured?: unknown; content?: unknown[]; isError: boolean }>`
       };
     });
   }
@@ -778,7 +795,27 @@ export class McpBridge {
     return descriptors;
   }
 
-  async call(requestedServer, requestedTool, args = {}, onTrace, onProgress) {
+  _isAuthorizedReadOnlyTool(client, toolDef) {
+    if (!toolDef) return false;
+    const hint = toolDef.annotations?.readOnlyHint;
+    if (hint === true) return true;
+    if (hint === false) return false;
+    const SERENA_READ_ONLY_TOOLS = new Set([
+      "get_symbols_overview",
+      "find_symbol",
+      "find_referencing_symbols",
+      "find_implementations",
+      "find_declaration",
+      "search_for_pattern",
+      "get_diagnostics_for_file",
+      "list_memories",
+      "read_memory",
+      "get_current_config"
+    ]);
+    return Boolean(client.isSerena && SERENA_READ_ONLY_TOOLS.has(toolDef.name));
+  }
+
+  async call(requestedServer, requestedTool, args = {}, onTrace, onProgress, { readOnly = false } = {}) {
     const specs = this.discoverServerSpecs();
     const serverKey = this.resolveServerKey(requestedServer, specs);
     if (!serverKey) {
@@ -813,10 +850,17 @@ export class McpBridge {
       traceFn
     ));
 
-    let actualToolName = requestedTool;
-    if (Array.isArray(tools) && !tools.some((t) => t.name === requestedTool)) {
-      const match = tools.find((t) => toJsIdentifier(t.name) === toJsIdentifier(requestedTool));
-      if (match) actualToolName = match.name;
+    const actualToolDef = Array.isArray(tools)
+      ? tools.find((t) => t.name === requestedTool) ||
+        tools.find((t) => toJsIdentifier(t.name) === toJsIdentifier(requestedTool)) ||
+        null
+      : null;
+    const actualToolName = actualToolDef ? actualToolDef.name : requestedTool;
+
+    if (readOnly && !this._isAuthorizedReadOnlyTool(client, actualToolDef)) {
+      throw new Error(
+        `MCP tool "${serverKey}.${actualToolName}" is not read-only and is disabled in inspect mode. Use execute instead.`
+      );
     }
 
     if (typeof traceFn === "function") {
@@ -838,6 +882,7 @@ export class McpBridge {
     const textParts = contentArr
       .filter((c) => c && c.type === "text" && typeof c.text === "string")
       .map((c) => c.text);
+    const nonTextBlocks = contentArr.filter((c) => c && c.type !== "text");
     const text = textParts.join("\n");
     let structured = raw?.structuredContent ?? null;
     if (structured === null && text) {
@@ -848,12 +893,17 @@ export class McpBridge {
       }
     }
 
-    return {
+    const result = {
       text,
-      structured,
-      isError: Boolean(raw?.isError),
-      raw
+      isError: Boolean(raw?.isError)
     };
+    if (structured !== null) {
+      result.structured = structured;
+    }
+    if (nonTextBlocks.length > 0) {
+      result.content = nonTextBlocks;
+    }
+    return result;
   }
 
   closeAll() {

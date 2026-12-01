@@ -30,47 +30,26 @@ const EXECUTE_TOOL_NAMES = new Set([
   "execute"
 ]);
 
+const INSPECT_INPUT_SCHEMA = {
+  type: "object",
+  properties: {
+    code: { type: "string", description: "Async JS/TS body (top-level await/return)." },
+    cwd: { type: "string", description: "Workspace dir override." },
+    title: { type: "string", description: "Optional short label." },
+    files: { type: "array", items: { type: "string" }, description: "Optional target paths." },
+    timeoutMs: { type: "integer", description: "Timeout ms (default 60000, max 300000)." },
+    maxToolCalls: { type: "integer", description: "Max nested calls (default 200)." }
+  },
+  required: ["code"],
+  additionalProperties: false
+};
+
 const EXECUTE_INPUT_SCHEMA = {
   type: "object",
   properties: {
-    title: {
-      type: "string",
-      description:
-        "Concise human-readable description for expanded tool logs and output digest (e.g. 'Inspect auth symbols & config' or 'Refactor token verifier & run tests')."
-    },
-    files: {
-      type: "array",
-      items: { type: "string" },
-      description:
-        "Optional list of primary files or directories inspected or modified in this step."
-    },
-    code: {
-      type: "string",
-      description:
-        "Async JavaScript/TypeScript function body to execute (top-level `await` and `return` supported)."
-    },
-    cwd: {
-      type: "string",
-      description: "Optional workspace directory override (defaults to active workspace root)."
-    },
-    dryRun: {
-      type: "boolean",
-      description:
-        "If true, stages `write`/`edit`/`multiEdit` on an in-memory overlay without modifying disk and returns a unified diff preview."
-    },
-    rollbackOnError: {
-      type: "boolean",
-      description:
-        "Automatically restore modified/created files if the script throws an unhandled error (defaults to config `atomicTransactions`, true)."
-    },
-    timeoutMs: {
-      type: "integer",
-      description: "Optional timeout in milliseconds (default: 60000, max: 300000)."
-    },
-    maxToolCalls: {
-      type: "integer",
-      description: "Optional cap on nested tool invocations during this run (default: 200)."
-    }
+    ...INSPECT_INPUT_SCHEMA.properties,
+    dryRun: { type: "boolean", description: "In-memory diff preview without disk writes." },
+    rollbackOnError: { type: "boolean", description: "Rollback modified files on error (default true)." }
   },
   required: ["code"],
   additionalProperties: false
@@ -79,57 +58,34 @@ const EXECUTE_INPUT_SCHEMA = {
 const TOOLS_SPEC = [
   {
     name: "inspect",
-    annotations: {
-      title: "CodeMode Inspect",
-      readOnlyHint: true,
-      openWorldHint: false
-    },
+    annotations: { title: "CodeMode Inspect", readOnlyHint: true, openWorldHint: false },
     description:
-      "Strictly read-only CodeMode batch: read files (`read`, `readMany`, `outline`), search (`list`, `glob`, `grep`), and inspect Git state (`git.status`, `git.diff`, `git.log`). Mutations (`write`, `edit`, `multiEdit`), `shell`, `fetch`, and upstream MCP calls are disabled in `inspect` (use `edit_files`, `run_checks`, or `execute` instead).",
-    inputSchema: EXECUTE_INPUT_SCHEMA
+      "Read-only JS/TS batch: `read`, `readMany`, `outline`, `list`, `glob`, `grep`, `git.*`, and read-only MCP/Serena tools (`get_symbols_overview`, `find_symbol`, `find_referencing_symbols`, `search_for_pattern`, `read_memory`). Mutations, `shell`, and `fetch` are disabled.",
+    inputSchema: INSPECT_INPUT_SCHEMA
   },
   {
     name: "edit_files",
-    annotations: {
-      title: "CodeMode Edit Files",
-      readOnlyHint: false,
-      openWorldHint: false
-    },
-    description:
-      "Transactional file modification CodeMode batch (`write`, `edit`, `multiEdit`, `dryRun: true` diff preview, automatic rollback on error). Prefer this over `execute` when creating, editing, or refactoring files so Antigravity Desktop displays `edit_files`.",
+    annotations: { title: "CodeMode Edit Files", readOnlyHint: false, openWorldHint: false },
+    description: "Transactional JS/TS file edits (`write`, `edit`, `multiEdit`, `dryRun`, auto-rollback).",
     inputSchema: EXECUTE_INPUT_SCHEMA
   },
   {
     name: "run_checks",
-    annotations: {
-      title: "CodeMode Run Checks",
-      readOnlyHint: false,
-      openWorldHint: true
-    },
-    description:
-      "Run tests, builds, linters, or shell verification pipelines (`shell`) in a CodeMode JS/TS batch. Prefer this over `execute` for command/test turns so Antigravity Desktop displays `run_checks`.",
+    annotations: { title: "CodeMode Run Checks", readOnlyHint: false, openWorldHint: true },
+    description: "Run tests, builds, linters, or shell pipelines (`shell`) in a JS/TS batch.",
     inputSchema: EXECUTE_INPUT_SCHEMA
   },
   {
     name: "git_ops",
-    annotations: {
-      title: "CodeMode Git Ops",
-      readOnlyHint: false,
-      openWorldHint: false
-    },
-    description:
-      "Inspect or operate on Git (`git.status`, `git.diff`, `git.log`, or `shell('git ...')`) in a CodeMode JS/TS batch. Prefer this over `execute` for Git turns so Antigravity Desktop displays `git_ops`.",
+    annotations: { title: "CodeMode Git Ops", readOnlyHint: false, openWorldHint: false },
+    description: "Git inspection and operations (`git.status`, `git.diff`, `git.log`, `shell('git ...')`).",
     inputSchema: EXECUTE_INPUT_SCHEMA
   },
   {
     name: "execute",
-    annotations: {
-      title: "CodeMode Execute",
-      readOnlyHint: false,
-      openWorldHint: true
-    },
+    annotations: { title: "CodeMode Execute", readOnlyHint: false, openWorldHint: true },
     description:
-      "General-purpose CodeMode JS/TS runner for mixed multi-phase scripts (e.g., inspect + edit + test in one atomic transaction) with full access to `read`, `readMany`, `outline`, `write`, `edit`, `multiEdit`, `list`, `glob`, `grep`, `git.*`, `shell`, `fetch`, `mcp.<server>.<tool>`, `search`, and `state`. For single-intent turns, prefer the semantic aliases `inspect`, `edit_files`, `run_checks`, or `git_ops`.",
+      "Full CodeMode JS/TS runner for mixed multi-phase scripts and mutating upstream MCP calls. Prefer `inspect`, `edit_files`, `run_checks`, or `git_ops` for single-intent turns.",
     inputSchema: EXECUTE_INPUT_SCHEMA
   },
   {
@@ -289,7 +245,7 @@ async function handleRpc(msg) {
         },
         serverInfo: {
           name: "codemode",
-          version: "1.4.1"
+          version: "1.5.0"
         }
       });
       return;

@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { loadConfig } from "../scripts/lib/config.mjs";
 import { CodeModeEngine } from "../scripts/lib/engine.mjs";
 import { McpBridge } from "../scripts/lib/mcp-bridge.mjs";
 
@@ -1271,5 +1272,127 @@ async function testSemanticToolAliasesAndHookRouting() {
 }
 
 await testUtf8BudgetTraceCompressionScopedStateAndCli();
+async function testTokenOptimizationsAndSerenaReadOnlyInspect() {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), "cm-tokens-"));
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), "cm-tokens-data-"));
+  try {
+    // 1. Default maxOutputBytes lowered to 32KB & rules/AGENTS.md stays lean
+    const { config } = loadConfig({ workspaceRoot: tmpWs, dataDir: tmpData });
+    assert.equal(config.maxOutputBytes, 32_768);
+    const rulesLen = fs.readFileSync(path.join(pluginRoot, "rules", "AGENTS.md"), "utf8").length;
+    assert.ok(rulesLen < 2600, `rules/AGENTS.md too large (${rulesLen} chars)`);
+
+    // 2. shell() strips ANSI + OSC 8 escape codes by default (Windows-safe script), preserves when rawAnsi: true
+    const ansiScript = path.join(tmpWs, "emit-ansi.mjs");
+    fs.writeFileSync(
+      ansiScript,
+      'const ESC = String.fromCharCode(27); process.stdout.write(ESC + "[31mFAIL" + ESC + "[0m " + ESC + "]8;;https://example.com" + ESC + "\\\\link" + ESC + "]8;;" + ESC + "\\\\");',
+      "utf8"
+    );
+    const engine = new CodeModeEngine({ dataDir: tmpData });
+    const ansiRes = await engine.execute({
+      cwd: tmpWs,
+      code: `
+        const stripped = await shell('node "emit-ansi.mjs"');
+        const raw = await shell({ command: 'node "emit-ansi.mjs"', rawAnsi: true });
+        return { stripped: stripped.stdout, rawHasEsc: raw.stdout.includes(String.fromCharCode(27) + "[31m") };
+      `
+    });
+    assert.equal(ansiRes.isError, false, ansiRes.formatted);
+    assert.equal(ansiRes.result.stripped, "FAIL link");
+    assert.equal(ansiRes.result.rawHasEsc, true);
+
+    // 3. Mock Serena MCP server with nextCursor pagination, explicit readOnlyHint: false override, and image content block
+    const fakeSerenaPath = path.join(tmpWs, "fake-serena.mjs");
+    fs.writeFileSync(
+      fakeSerenaPath,
+      `import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const m = JSON.parse(line);
+  if (m.id == null) return;
+  if (m.method === "initialize") return send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "serena", version: "1.0" } } });
+  if (m.method === "tools/list") {
+    if (!m.params?.cursor) {
+      return send({ jsonrpc: "2.0", id: m.id, result: { nextCursor: "p2", tools: [
+        { name: "activate_project", inputSchema: { type: "object", properties: { project: { type: "string" } } } },
+        { name: "find_symbol", inputSchema: { type: "object", properties: { name_path_pattern: { type: "string" }, include_body: { type: "boolean" } }, required: ["name_path_pattern"] } },
+        { name: "read_memory", annotations: { readOnlyHint: false }, inputSchema: { type: "object", properties: {} } }
+      ] } });
+    }
+    return send({ jsonrpc: "2.0", id: m.id, result: { tools: [
+      { name: "replace_symbol_body", inputSchema: { type: "object", properties: { name_path_pattern: { type: "string" } } } },
+      { name: "render_graph", annotations: { readOnlyHint: true }, inputSchema: { type: "object", properties: {} } }
+    ] } });
+  }
+  if (m.method === "tools/call") {
+    const t = m.params?.name;
+    if (t === "find_symbol" && !m.params?.arguments?.name_path_pattern) {
+      return send({ jsonrpc: "2.0", id: m.id, result: { content: [{ type: "text", text: "missing name_path_pattern" }], isError: true } });
+    }
+    if (t === "render_graph") {
+      return send({ jsonrpc: "2.0", id: m.id, result: { content: [{ type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" }], isError: false } });
+    }
+    return send({ jsonrpc: "2.0", id: m.id, result: { content: [{ type: "text", text: JSON.stringify({ tool: t, ok: true }) }], isError: false } });
+  }
+});`,
+      "utf8"
+    );
+    fs.mkdirSync(path.join(tmpWs, ".agents"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpWs, ".agents", "mcp_config.json"),
+      JSON.stringify({ mcpServers: { serena: { command: "node", args: [fakeSerenaPath] } } }),
+      "utf8"
+    );
+
+    const bridge = new McpBridge({ selfScriptPath: path.join(pluginRoot, "scripts", "mcp-server.mjs"), dataDir: tmpData });
+    const engWithMcp = new CodeModeEngine({ dataDir: tmpData, mcpBridge: bridge });
+    try {
+      // Read-only Serena find_symbol allowed inside inspect (readOnly: true) and has NO `raw` key!
+      const roRes = await engWithMcp.execute({
+        cwd: tmpWs,
+        readOnly: true,
+        code: `
+          const r = await mcp.serena.find_symbol({ name_path_pattern: "Foo/bar", include_body: true });
+          const img = await mcp.serena.render_graph({});
+          return { hasRaw: "raw" in r, structured: r.structured, imgType: img.content?.[0]?.type, imgHasRaw: "raw" in img };
+        `
+      });
+      assert.equal(roRes.isError, false, roRes.formatted);
+      assert.equal(roRes.result.hasRaw, false, "McpBridge.call must not duplicate raw payload");
+      assert.equal(roRes.result.structured?.tool, "find_symbol");
+      assert.equal(roRes.result.imgType, "image", "Non-text image block from page 2 tool must be preserved");
+      assert.equal(roRes.result.imgHasRaw, false);
+
+      // Explicit readOnlyHint: false overrides Serena fallback
+      const explicitFalseRes = await engWithMcp.execute({
+        cwd: tmpWs,
+        readOnly: true,
+        code: `return await mcp.serena.read_memory({});`
+      });
+      assert.equal(explicitFalseRes.isError, true, "Explicit readOnlyHint: false must be blocked in inspect");
+
+      // Mutating Serena replace_symbol_body is blocked inside inspect (readOnly: true)!
+      const mutRes = await engWithMcp.execute({
+        cwd: tmpWs,
+        readOnly: true,
+        code: `return await mcp.serena.replace_symbol_body({ name_path_pattern: "Foo" });`
+      });
+      assert.equal(mutRes.isError, true, "Mutating Serena tool must be blocked in read-only inspect");
+      assert.match(mutRes.formatted, /not read-only/);
+    } finally {
+      bridge.closeAll();
+    }
+
+    logPass("Token optimizations (32KB default, ANSI strip, no MCP raw dup, lean rules, Serena read-only in inspect)");
+  } finally {
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+}
+
 await testSemanticToolAliasesAndHookRouting();
+await testTokenOptimizationsAndSerenaReadOnlyInspect();
 console.log("All checks passed!");

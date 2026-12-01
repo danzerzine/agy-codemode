@@ -3,6 +3,30 @@
 All notable changes to **agy-codemode** are documented in this file.
 Format follows Keep a Changelog and Semantic Versioning.
 
+## [1.5.0] - 2026-12-01
+
+### Added
+
+- **Read-Only Serena & MCP Support Inside `inspect`**:
+  - Added `McpBridge.isReadOnlyTool()` so `inspect` (`readOnlyHint: true`) permits upstream MCP tools annotated with `readOnlyHint: true` as well as Serena's strictly read-only symbolic tools (`get_symbols_overview`, `find_symbol`, `find_referencing_symbols`, `find_implementations`, `find_declaration`, `search_for_pattern`, `get_diagnostics_for_file`, `list_memories`, `read_memory`, `get_current_config`), while still blocking mutating MCP tools, file writes, `shell`, and `fetch`.
+- **Token-First Reading Ladder**:
+  - Updated `rules/AGENTS.md` to guide symbol-first navigation (`outline()` / `mcp.serena.get_symbols_overview` → `mcp.serena.find_symbol({ name_path_pattern, include_body: true })` → sliced `read()`) instead of dumping whole large files into context.
+- **Offline Token & Latency Benchmark Suite (`tests/benchmark.mjs`)**:
+  - Added repeatable zero-API-cost benchmark measuring per-turn prompt/schema overhead, context savings across 4 realistic scenarios (raw tools vs CodeMode), and runtime/hook latency (`node tests/benchmark.mjs` / `--json`).
+- **Multi-Worker `/swarm` Hardening**:
+  - Added worktree-scoped `state` fallback (`ws-<hash>`) when concurrent workers share a host and overwrite `last-workspace.json`, and raised the per-worktree MCP client LRU pool cap from `3` to `8`.
+  - Added `nextCursor` pagination support in both stdio and HTTP MCP `listTools()`, preserved non-text MCP content blocks (`image`/`audio`/`resource`) without duplicating `raw`, and switched ANSI stripping to Node's built-in `stripVTControlCharacters`.
+
+### Changed
+
+- **Eliminated 3× MCP/Serena Payload Duplication**:
+  - Removed the redundant `raw` envelope from `McpBridge.call()` return values and omitted `structured` when `null`, cutting 55–70% of tokens on every upstream MCP / Serena call.
+- **Halved Per-Turn System Prompt & Slimmed Tool Schemas**:
+  - Compressed `rules/AGENTS.md` from ~4.9 KB to ~1.9 KB (~650–700 input tokens saved per turn), separated `INSPECT_INPUT_SCHEMA` (removing unused `dryRun`/`rollbackOnError` fields), and tightened `TOOLS_SPEC` parameter descriptions.
+- **Tighter Output & Shell Token Hygiene**:
+  - Lowered default `maxOutputBytes` from `102_400` (100 KB) to `32_768` (32 KB) to prevent accidental 30k-token context spikes.
+  - Compacted nested JSON serialization in `serializeSmartResult`, capped successful compact trace output to 8 lines (full 55 lines preserved on errors), and stripped ANSI color escape codes from `shell()` `stdout`/`stderr` by default (opt out via `rawAnsi: true`).
+
 ## [1.4.1] - 2026-12-01
 
 ### Added

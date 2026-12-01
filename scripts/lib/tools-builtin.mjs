@@ -4,6 +4,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { stripVTControlCharacters } from "node:util";
 
 const DEFAULT_IGNORED_DIRS = new Set([
   ".git",
@@ -18,6 +19,11 @@ const DEFAULT_IGNORED_DIRS = new Set([
   "venv",
   "target"
 ]);
+
+function stripAnsi(str) {
+  if (typeof str !== "string" || !str.includes("\x1b")) return str;
+  return stripVTControlCharacters(str);
+}
 
 function previewValue(val, maxLen = 56) {
   if (val === undefined || val === null) return "";
@@ -1285,14 +1291,16 @@ export function createBuiltinTools({
       child.on("close", (code) => {
         clearTimeout(timer);
         const exitCode = typeof code === "number" ? code : timedOut ? 124 : 1;
-        activity.sandboxBytes += Buffer.byteLength(stdout + stderr, "utf8");
+        const cleanOut = opts.rawAnsi ? stdout : stripAnsi(stdout);
+        const cleanErr = opts.rawAnsi ? stderr : stripAnsi(stderr);
+        activity.sandboxBytes += Buffer.byteLength(cleanOut + cleanErr, "utf8");
         activity.commands.push(`${previewValue(command, 32)} (exit ${exitCode})`);
         resolve({
           ok: exitCode === 0 && !timedOut,
           exitCode,
           timedOut,
-          stdout,
-          stderr
+          stdout: cleanOut,
+          stderr: cleanErr
         });
       });
     });
