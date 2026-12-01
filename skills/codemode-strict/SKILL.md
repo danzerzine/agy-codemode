@@ -9,7 +9,7 @@ description: >-
 Call `codemode_runtime` -> `configure` to inspect or update how Antigravity routes tools through CodeMode (all modes run on the standard `1x` Antigravity agent without custom `4x` agent profiles):
 
 - **`hybrid` mode** *(default in v1.4)*:
-  - Allows `1` fast-path direct read-only call (`hybridReadBudget: 1`) without hook-denial overhead, while immediately gating mutating tools and multi-step read chains (`2+` reads) into `codemode_runtime` -> `execute`.
+  - Allows `1` fast-path direct read-only call (`hybridReadBudget: 1`) without hook-denial overhead, while immediately gating mutating tools and multi-step read chains (`2+` reads) into `codemode_runtime` (`inspect`, `edit_files`, `run_checks`, `git_ops`, or `execute`).
 - **`strict` mode**:
   - Blocks all direct calls to `view_file`, `write_to_file`, `replace_file_content`, `multi_replace_file_content`, `list_dir`, `find_by_name`, `grep_search`, `run_command`, `read_url_content`, and upstream `mcp_*` tools via `PreToolUse`, requiring execution inside `codemode_runtime` -> `execute`. Automatically relaxes for MCP-less read-only subagents.
 - **`smart` mode**:

@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/logo.svg" width="96" height="96" alt="Логотип agy-codemode" />
-  <h1>agy-codemode v1.4</h1>
-  <p><strong>Плагин CodeMode для Google Antigravity</strong> — объединяет файловые, Git, shell и MCP-вызовы в один изолированный транзакционный ход с понятной индикацией действий и файлов в Desktop UI.</p>
+  <h1>agy-codemode v1.4.1</h1>
+  <p><strong>Плагин CodeMode для Google Antigravity</strong> — объединяет файловые, Git, shell и MCP-вызовы в один изолированный транзакционный ход с понятными семантическими подписями в Desktop UI.</p>
 
   <p>
     <a href="README.md">English</a> ·
@@ -11,19 +11,14 @@
     <a href="CHANGELOG.md">Changelog</a>
   </p>
 
-  <p>
-    <img src="https://img.shields.io/badge/Antigravity-Plugin%20v1.4.0-blue" alt="Antigravity Plugin v1.4.0" />
-    <img src="https://img.shields.io/badge/Node.js-18%2B-339933?logo=node.js&logoColor=white" alt="Node.js 18+" />
-    <img src="https://img.shields.io/badge/Dependencies-0-brightgreen" alt="Без зависимостей" />
-    <img src="https://img.shields.io/badge/License-MIT-yellow" alt="Лицензия MIT" />
-  </p>
+  <p><code>Antigravity Plugin v1.4.1</code> · <code>Node.js 18+</code> · <code>0 зависимостей</code> · <code>MIT</code></p>
 </div>
 
 ---
 
 ## Что нового в v1.4?
 
-- **Прозрачность в Antigravity Desktop UI**: вместо безликой стены `codemode execute` каждый вызов показывает человекочитаемый `title`, список целевых `files` (заполняется моделью или автоматически из кода хуком `PreToolUse`), потоковый `notifications/progress` по каждому шагу и компактную сводку изменённых/прочитанных файлов в первой строке ответа.
+- **Прозрачность в Antigravity Desktop UI**: вместо стены одинаковых `execute · codemode_runtime` плагин предоставляет семантические алиасы тулов (`inspect`, `edit_files`, `run_checks`, `git_ops`, `execute`), связку с `update_focus`, анти-веер батчинга в один вызов, авто-подстановку `title`/`files` в `PreToolUse`, потоковый `notifications/progress` и компактную сводку в первой строке ответа.
 - **Режим `hybrid` по умолчанию**: пропускает одиночное быстрое чтение напрямую без лишнего отказа хука, но автоматически переводит цепочки из 2+ чтений и любые правки/команды в пакетный `execute`.
 - **Атомарные транзакции и `dryRun`**: при необработанной ошибке в середине скрипта все затронутые файлы автоматически откатываются к исходному состоянию; флаг `dryRun: true` строит unified diff в памяти без записи на диск.
 - **Умный `edit()` и встроенные `outline()`, `readMany()`, `git.*`**: нечёткое сопоставление отступов, подсказка номеров ближайших строк при промахе и мгновенное извлечение структуры символов без внешнего LSP.

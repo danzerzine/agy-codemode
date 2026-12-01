@@ -3,6 +3,23 @@
 All notable changes to **agy-codemode** are documented in this file.
 Format follows Keep a Changelog and Semantic Versioning.
 
+## [1.4.1] - 2026-12-01
+
+### Added
+
+- **Semantic MCP Tool Aliases for Antigravity Desktop Timeline**:
+  - Exposed `inspect` (`readOnlyHint: true`), `edit_files`, `run_checks`, and `git_ops` alongside `execute` on `codemode_runtime` so collapsed Antigravity Desktop rows display the operation category instead of an opaque wall of `execute · codemode_runtime`.
+  - Updated `PreToolUse` / `PostToolUse` matchers and `scripts/hooks-handler.mjs` to auto-inject `cwd` / `title` / `files` on all semantic aliases and steer blocked direct tools to the matching alias (`view_file` → `inspect`, `edit_file` → `edit_files`, `run_command` → `run_checks`).
+- **Desktop Focus Pairing & Anti-Fan-Out Rules**:
+  - Updated `rules/AGENTS.md` and skills to pair multi-step CodeMode phases with Antigravity's built-in `update_focus` and batch independent operations into a single `Promise.all([...])` call per turn instead of parallel tool fan-out.
+
+### Fixed
+
+- **Plugin Overview Badge Layout**: Replaced external `shields.io` SVG `<img>` badges in `README.md` and `README.ru.md` with compact inline `<code>` pills so Antigravity Desktop's Plugin Overview tab no longer stretches badges to 100% full-width banners.
+- **Strict Read-Only Enforcement for `inspect`**: Enforced `readOnly: true` inside `CodeModeEngine.execute()` for `inspect` calls (blocking `write`, `edit`, `multiEdit`, `shell`, `fetch`, upstream MCP calls, and session-state persistence) so `annotations.readOnlyHint: true` is honored at runtime.
+- **Lazy `call_mcp_tool` & `read_file` Hook Coverage**: Added `call_mcp_tool` and `read_file` to `PreToolUse`/`PostToolUse` matchers so lazy Desktop MCP calls receive nested `Arguments` `cwd`/`title`/`files` injection (with independent `files` inference even when `title` is explicit) and direct `read_file` calls respect `hybrid`/`strict` gating.
+- **Parallel Write Rollback Safety**: Awaits all in-flight host calls via `Promise.allSettled` before executing `journal.rollback()` so concurrent `Promise.all` writes cannot commit after an earlier sibling rejects.
+
 ## [1.4.0] - 2026-12-01
 
 ### Added

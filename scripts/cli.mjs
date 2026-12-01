@@ -29,7 +29,7 @@ function formatBytes(n) {
 }
 
 function printHelp() {
-  console.log(`agy-codemode v1.4.0 CLI
+  console.log(`agy-codemode v1.4.1 CLI
 
 Usage:
   node scripts/cli.mjs doctor             Verify Node, ripgrep, git, configs & upstream MCP servers
@@ -62,7 +62,7 @@ if (subcmd === "doctor") {
   });
   const mcpSpecs = bridge.discoverServerSpecs();
 
-  console.log("=== agy-codemode v1.4.0 Environment Doctor ===");
+  console.log("=== agy-codemode v1.4.1 Environment Doctor ===");
   console.log(`  Plugin Root       : ${pluginRoot}`);
   console.log(`  Global Install    : ${isInstalledGlobally ? `OK (${installedPluginDir})` : `Not linked at ${installedPluginDir}`}`);
   console.log(`  Node.js Runtime   : v${nodeVer} (${nativeTs ? "native stripTypeScriptTypes" : "fallback TS lexer"})`);

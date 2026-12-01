@@ -475,6 +475,7 @@ export class CodeModeEngine {
     timeoutMs,
     maxToolCalls,
     dryRun = false,
+    readOnly = false,
     rollbackOnError,
     sessionId,
     onProgress
@@ -553,41 +554,61 @@ export class CodeModeEngine {
       this.mcpBridge.idleTimeoutMs = config.mcpIdleTimeoutMs;
     }
 
-    const hostInvoke = async (kind, target, args) => {
-      if (aborted) {
-        return JSON.stringify({ __cmError: "Execution timed out." });
-      }
-      if (kind !== "meta" || target === "search") {
-        callCount++;
-        if (callCount > effectiveMaxCalls) {
-          nestedErrors++;
-          return JSON.stringify({
-            __cmError: `Max tool calls limit (${effectiveMaxCalls}) exceeded in a single CodeMode script.`
-          });
-        }
-      }
+    const READ_ONLY_BLOCKED_BUILTINS = new Set([
+      "write",
+      "edit",
+      "multiEdit",
+      "shell",
+      "fetch"
+    ]);
+    const pendingHostCalls = new Set();
 
-      try {
-        if (kind === "builtin") {
-          const fn = builtins.all[target];
-          if (typeof fn !== "function") {
-            throw new Error(`Unknown built-in tool "${target}".`);
+    const hostInvoke = (kind, target, args) => {
+      const p = (async () => {
+        if (aborted) {
+          return JSON.stringify({ __cmError: "Execution timed out." });
+        }
+        if (kind !== "meta" || target === "search") {
+          callCount++;
+          if (callCount > effectiveMaxCalls) {
+            nestedErrors++;
+            return JSON.stringify({
+              __cmError: `Max tool calls limit (${effectiveMaxCalls}) exceeded in a single CodeMode script.`
+            });
           }
-          const value = await fn(args);
-          return JSON.stringify({ value: value ?? null });
         }
 
-        if (kind === "mcp") {
-          if (!this.mcpBridge) {
-            throw new Error("MCP bridge is not initialized.");
+        try {
+          if (kind === "builtin") {
+            if (readOnly && READ_ONLY_BLOCKED_BUILTINS.has(target)) {
+              throw new Error(
+                `Tool "${target}" is disabled in read-only \`inspect\` mode. Use \`edit_files\`, \`run_checks\`, or \`execute\` instead.`
+              );
+            }
+            const fn = builtins.all[target];
+            if (typeof fn !== "function") {
+              throw new Error(`Unknown built-in tool "${target}".`);
+            }
+            const value = await fn(args);
+            return JSON.stringify({ value: value ?? null });
           }
-          const sepIdx = target.indexOf("::");
-          const srv = target.slice(0, sepIdx);
-          const tl = target.slice(sepIdx + 2);
-          if (dryRun) {
-            builtins.activity.mcpCalls.push(`[skipped dryRun] ${srv}.${tl}`);
-            return JSON.stringify({ value: { skippedInDryRun: true, text: "[dryRun] Upstream MCP call skipped." } });
-          }
+
+          if (kind === "mcp") {
+            if (readOnly) {
+              throw new Error(
+                "Upstream MCP calls are disabled in read-only `inspect` mode. Use `execute` to call upstream MCP tools."
+              );
+            }
+            if (!this.mcpBridge) {
+              throw new Error("MCP bridge is not initialized.");
+            }
+            const sepIdx = target.indexOf("::");
+            const srv = target.slice(0, sepIdx);
+            const tl = target.slice(sepIdx + 2);
+            if (dryRun) {
+              builtins.activity.mcpCalls.push(`[skipped dryRun] ${srv}.${tl}`);
+              return JSON.stringify({ value: { skippedInDryRun: true, text: "[dryRun] Upstream MCP call skipped." } });
+            }
           builtins.activity.mcpCalls.push(`${srv}.${tl}`);
           const value = await this.mcpBridge.call(srv, tl, args, pushTrace, handleStepProgress);
           if (value?.text) {
@@ -625,10 +646,14 @@ export class CodeModeEngine {
         }
 
         throw new Error(`Unsupported host call kind "${kind}".`);
-      } catch (err) {
-        nestedErrors++;
-        return JSON.stringify({ __cmError: err?.message || String(err) });
-      }
+        } catch (err) {
+          nestedErrors++;
+          return JSON.stringify({ __cmError: err?.message || String(err) });
+        }
+      })();
+      pendingHostCalls.add(p);
+      p.finally(() => pendingHostCalls.delete(p));
+      return p;
     };
 
     const hostLog = (level, message) => {
@@ -705,7 +730,7 @@ ${jsBody}
       const envelope = JSON.parse(String(rawEnvelopeJson));
       const hostResult = envelope.hasValue ? envelope.value : undefined;
 
-      if (!dryRun) {
+      if (!dryRun && !readOnly) {
         this._persistState(resolvedSessionId, exportStateJson(), config.maxStateBytes);
       }
 
@@ -764,6 +789,10 @@ ${jsBody}
       clearTimeout(timerId);
       aborted = true;
       builtins.journal.aborted = true;
+
+      if (pendingHostCalls.size > 0) {
+        await Promise.allSettled([...pendingHostCalls]);
+      }
 
       let rolledBackFiles = [];
       if (shouldRollbackOnError && !dryRun) {

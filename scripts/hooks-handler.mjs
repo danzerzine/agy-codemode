@@ -6,6 +6,7 @@ import { getRuntimeTempDir, loadConfig, recordLastWorkspaceHint } from "./lib/co
 
 const READ_ONLY_BUILTIN_TOOLS = new Set([
   "view_file",
+  "read_file",
   "list_dir",
   "find_by_name",
   "grep_search",
@@ -21,39 +22,73 @@ const MUTATING_BUILTIN_TOOLS = new Set([
   "run_command"
 ]);
 
+const CODEMODE_EXEC_TOOLS = new Set([
+  "execute",
+  "inspect",
+  "edit_files",
+  "run_checks",
+  "git_ops"
+]);
+
+const CODEMODE_CWD_TOOLS = new Set([
+  ...CODEMODE_EXEC_TOOLS,
+  "search",
+  "configure"
+]);
+
+function stripCodemodePrefix(toolName) {
+  if (!toolName) return "";
+  const idx = toolName.lastIndexOf("codemode_runtime_");
+  if (idx !== -1) {
+    return toolName.slice(idx + "codemode_runtime_".length);
+  }
+  return toolName;
+}
+
 function isCodemodeOwnTool(toolName) {
   if (!toolName) return false;
   return (
     toolName.includes("codemode_runtime") ||
-    toolName === "execute" ||
-    toolName === "search" ||
-    toolName === "configure"
+    CODEMODE_CWD_TOOLS.has(toolName)
   );
 }
 
 function isCodemodeExecuteTool(toolName) {
   if (!toolName) return false;
-  return toolName.endsWith("codemode_runtime_execute") || toolName === "execute";
+  return CODEMODE_EXEC_TOOLS.has(stripCodemodePrefix(toolName));
 }
 
 function isCodemodeCwdAwareTool(toolName) {
   if (!toolName) return false;
-  return (
-    toolName.endsWith("codemode_runtime_execute") ||
-    toolName.endsWith("codemode_runtime_search") ||
-    toolName.endsWith("codemode_runtime_configure") ||
-    toolName === "execute" ||
-    toolName === "search" ||
-    toolName === "configure"
-  );
+  return CODEMODE_CWD_TOOLS.has(stripCodemodePrefix(toolName));
 }
 
-function isWrappedTool(toolName, strictBlockMcp) {
+function suggestSemanticTool(toolName) {
+  if (READ_ONLY_BUILTIN_TOOLS.has(toolName)) return "inspect";
+  if (toolName === "run_command") return "run_checks";
+  if (MUTATING_BUILTIN_TOOLS.has(toolName)) return "edit_files";
+  return "execute";
+}
+
+function unwrapCallMcpTool(toolName, toolArgs) {
+  if (toolName !== "call_mcp_tool" || !toolArgs || typeof toolArgs !== "object") {
+    return { isCallMcpWrapper: false, serverName: null, effectiveToolName: toolName, effectiveArgs: toolArgs || {} };
+  }
+  const serverName = typeof toolArgs.ServerName === "string" ? toolArgs.ServerName : "";
+  const nestedTool = typeof toolArgs.ToolName === "string" ? toolArgs.ToolName : "";
+  const nestedArgs = toolArgs.Arguments && typeof toolArgs.Arguments === "object" ? toolArgs.Arguments : {};
+  const effectiveToolName = serverName && nestedTool ? `mcp_${serverName}_${nestedTool}` : toolName;
+  return { isCallMcpWrapper: true, serverName, effectiveToolName, effectiveArgs: nestedArgs };
+}
+
+function isWrappedTool(toolName, strictBlockMcp, serverName = null) {
   if (!toolName || isCodemodeOwnTool(toolName)) return false;
   if (READ_ONLY_BUILTIN_TOOLS.has(toolName) || MUTATING_BUILTIN_TOOLS.has(toolName)) {
     return true;
   }
-  if (strictBlockMcp && toolName.startsWith("mcp_")) return true;
+  if (strictBlockMcp && (toolName.startsWith("mcp_") || (serverName && serverName !== "codemode_runtime"))) {
+    return true;
+  }
   return false;
 }
 
@@ -278,11 +313,13 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
   const { config } = loadConfig({ workspaceRoot: activeWorkspace });
 
   if (phase === "pre-tool") {
-    const toolName = payload?.toolCall?.name || "";
-    const toolArgs = payload?.toolCall?.args || {};
+    const rawToolName = payload?.toolCall?.name || "";
+    const rawToolArgs = payload?.toolCall?.args || {};
+    const { isCallMcpWrapper, serverName, effectiveToolName: toolName, effectiveArgs: toolArgs } =
+      unwrapCallMcpTool(rawToolName, rawToolArgs);
     const tracker = readTracker(convId);
 
-    // 1. Calls to CodeMode itself: mark session as MCP-capable, auto-inject `cwd`, and auto-synthesize `title`/`files` for Desktop UI when omitted!
+    // 1. Calls to CodeMode itself (direct or via lazy `call_mcp_tool`): mark session as MCP-capable, auto-inject `cwd`, and auto-synthesize `title`/`files` when omitted!
     if (isCodemodeOwnTool(toolName)) {
       if (!tracker.hasUsedCodemode || tracker.strictReadDenials > 0 || tracker.hybridReadsUsed > 0) {
         tracker.hasUsedCodemode = true;
@@ -292,27 +329,30 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
         writeTracker(convId, tracker);
       }
 
-      const overwrite = {};
+      const nestedOverwrite = {};
       if (activeWorkspace && isCodemodeCwdAwareTool(toolName) && !toolArgs.cwd) {
-        overwrite.cwd = activeWorkspace;
+        nestedOverwrite.cwd = activeWorkspace;
       }
 
       if (
         config.autoAnnotateDesktopTitle !== false &&
         isCodemodeExecuteTool(toolName) &&
-        !toolArgs.title &&
+        (!toolArgs.title || !toolArgs.files) &&
         typeof toolArgs.code === "string"
       ) {
         const inferred = inferDesktopSummaryFromCode(toolArgs.code);
-        if (inferred.title) {
-          overwrite.title = inferred.title;
+        if (!toolArgs.title && inferred.title) {
+          nestedOverwrite.title = inferred.title;
         }
         if (!toolArgs.files && inferred.files.length > 0) {
-          overwrite.files = inferred.files;
+          nestedOverwrite.files = inferred.files;
         }
       }
 
-      if (Object.keys(overwrite).length > 0) {
+      if (Object.keys(nestedOverwrite).length > 0) {
+        const overwrite = isCallMcpWrapper
+          ? { Arguments: { ...toolArgs, ...nestedOverwrite } }
+          : nestedOverwrite;
         emitJson({ decision: "allow", overwrite });
       }
 
@@ -330,7 +370,7 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
 
     // 2. Hybrid mode: allow up to `hybridReadBudget` (default 1) fast-path read calls without penalty,
     // while immediately gating mutating tools and multi-read chains into `execute`!
-    if (config.mode === "hybrid" && isWrappedTool(toolName, config.strictBlockMcp)) {
+    if (config.mode === "hybrid" && isWrappedTool(toolName, config.strictBlockMcp, serverName)) {
       const isReadOnlyTool = READ_ONLY_BUILTIN_TOOLS.has(toolName);
       if (isReadOnlyTool) {
         if (tracker.mcpUnavailableSubagent || hasExplicitReadOnlySubagentMarker(payload)) {
@@ -357,17 +397,18 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
         }
       }
 
+      const suggested = suggestSemanticTool(toolName);
       emitJson({
         decision: "deny",
         reason:
-          `[CodeMode hybrid] Batch multi-step reads, edits, shell commands, and MCP calls inside \`codemode_runtime\` -> \`execute({ title: "<what & which files>", code${
+          `[CodeMode hybrid] Batch multi-step reads, edits, shell commands, and MCP calls inside \`codemode_runtime\` -> \`${suggested}({ title: "<what & which files>", code${
             activeWorkspace ? `, cwd: ${JSON.stringify(activeWorkspace)}` : ""
-          } })\` so intermediate outputs stay out of context.`
+          } })\` (or \`execute\` for mixed steps) so intermediate outputs stay out of context.`
       });
     }
 
     // 3. Strict mode enforcement with automatic relaxation for read-only / MCP-less subagents
-    if (config.mode === "strict" && isWrappedTool(toolName, config.strictBlockMcp)) {
+    if (config.mode === "strict" && isWrappedTool(toolName, config.strictBlockMcp, serverName)) {
       const isReadOnlyTool = READ_ONLY_BUILTIN_TOOLS.has(toolName);
 
       if (isReadOnlyTool) {
@@ -391,20 +432,21 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
           emitJson({
             decision: "deny",
             reason:
-              `[CodeMode strict] Direct call to "${toolName}" is disabled. Run reads/searches inside \`codemode_runtime\` -> \`execute({ title: "<short description>", code${
+              `[CodeMode strict] Direct call to "${toolName}" is disabled. Run reads/searches inside \`codemode_runtime\` -> \`inspect({ title: "<short description>", code${
                 activeWorkspace ? `, cwd: ${JSON.stringify(activeWorkspace)}` : ""
               } })\`. (If \`codemode_runtime\` is unavailable in this subagent, retry "${toolName}" once to unlock read-only fallback automatically.)`
           });
         }
       }
 
+      const suggested = suggestSemanticTool(toolName);
       emitJson({
         decision: "deny",
         reason:
           `[CodeMode strict] Direct call to "${toolName}" is disabled because all tools are wrapped in CodeMode. ` +
-          `Invoke \`codemode_runtime\` -> \`execute({ title: "<short description>", code${
+          `Invoke \`codemode_runtime\` -> \`${suggested}({ title: "<short description>", code${
             activeWorkspace ? `, cwd: ${JSON.stringify(activeWorkspace)}` : ""
-          } })\` to run workspace tools (\`read\`, \`outline\`, \`write\`, \`edit\`, \`multiEdit\`, \`list\`, \`glob\`, \`grep\`, \`git.*\`, \`shell\`, \`fetch\`) and MCP tools (\`mcp.<server>.<tool>(args)\`) inside a single JavaScript program.`
+          } })\` (or \`execute\` for mixed steps) to run workspace tools (\`read\`, \`outline\`, \`write\`, \`edit\`, \`multiEdit\`, \`list\`, \`glob\`, \`grep\`, \`git.*\`, \`shell\`, \`fetch\`) and MCP tools (\`mcp.<server>.<tool>(args)\`) inside a single JavaScript program.`
       });
     }
 
@@ -412,7 +454,9 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
   }
 
   if (phase === "post-tool") {
-    const toolName = payload?.toolCall?.name || "";
+    const rawToolName = payload?.toolCall?.name || "";
+    const rawToolArgs = payload?.toolCall?.args || {};
+    const { serverName, effectiveToolName: toolName } = unwrapCallMcpTool(rawToolName, rawToolArgs);
     const tracker = readTracker(convId);
 
     if (isCodemodeOwnTool(toolName)) {
@@ -421,7 +465,7 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
       tracker.hybridReadsUsed = 0;
       tracker.streak = 0;
       writeTracker(convId, tracker);
-    } else if (config.mode === "smart" && isWrappedTool(toolName, true)) {
+    } else if (config.mode === "smart" && isWrappedTool(toolName, true, serverName)) {
       tracker.streak = (tracker.streak || 0) + 1;
       writeTracker(convId, tracker);
     }

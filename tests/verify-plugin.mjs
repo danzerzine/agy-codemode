@@ -301,7 +301,7 @@ async function testUpstreamMcpBridgeAndStdioServer() {
 
     const listRes = await rpc("tools/list", {});
     const toolNames = listRes.result.tools.map((t) => t.name);
-    assert.deepEqual(toolNames, ["execute", "search", "configure"]);
+    assert.deepEqual(toolNames, ["inspect", "edit_files", "run_checks", "git_ops", "execute", "search", "configure"]);
 
     // Search upstream MCP tools
     const searchRes = await rpc("tools/call", {
@@ -1061,5 +1061,215 @@ await testHybridModeFastPathAndGating();
 await testAtomicRollbackAndDryRunOverlay();
 await testFuzzyEditAndNearMissDiagnostics();
 await testOutlineReadManyGitAndMtimeCache();
+async function testSemanticToolAliasesAndHookRouting() {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), "cm-aliases-"));
+  const hookScript = path.join(pluginRoot, "scripts", "hooks-handler.mjs");
+  const serverPath = path.join(pluginRoot, "scripts", "mcp-server.mjs");
+  const isolatedTempDir = path.join(tmpWs, ".cm-tmp-streaks");
+
+  const runHook = (phase, payload, envExtra = {}) => {
+    const res = spawnSync("node", [hookScript, phase], {
+      cwd: pluginRoot,
+      input: JSON.stringify(payload),
+      encoding: "utf8",
+      env: { ...process.env, CODEMODE_TEMP_DIR: isolatedTempDir, ...envExtra }
+    });
+    assert.equal(res.status, 0, `Hook failed: ${res.stderr}`);
+    return JSON.parse(res.stdout.trim());
+  };
+
+  try {
+    fs.writeFileSync(path.join(tmpWs, "sample.txt"), "hello\n", "utf8");
+
+    // 1. Hook recognizes semantic aliases for cwd + title auto-injection
+    for (const alias of ["inspect", "edit_files", "run_checks", "git_ops"]) {
+      const res = runHook("pre-tool", {
+        conversationId: `alias-${alias}-${Date.now()}`,
+        workspacePaths: [tmpWs],
+        toolCall: {
+          name: `mcp_codemode_runtime_${alias}`,
+          args: { code: `return await read("sample.txt");` }
+        }
+      });
+      assert.equal(res.decision, "allow", `Expected allow for ${alias}`);
+      assert.equal(res.overwrite?.cwd, tmpWs, `Expected cwd injection for ${alias}`);
+      assert.match(res.overwrite?.title || "", /read sample\.txt/, `Expected title inference for ${alias}`);
+    }
+
+    // 1b. Lazy `call_mcp_tool` wrapper receives nested `Arguments` overwrite + independent `files` inference when `title` is explicit
+    const wrappedRes = runHook("pre-tool", {
+      conversationId: `alias-wrap-${Date.now()}`,
+      workspacePaths: [tmpWs],
+      toolCall: {
+        name: "call_mcp_tool",
+        args: {
+          ServerName: "codemode_runtime",
+          ToolName: "inspect",
+          Arguments: {
+            title: "Explicit title",
+            code: `return await read("sample.txt");`
+          }
+        }
+      }
+    });
+    assert.equal(wrappedRes.decision, "allow");
+    assert.equal(wrappedRes.overwrite?.Arguments?.cwd, tmpWs);
+    assert.equal(wrappedRes.overwrite?.Arguments?.title, "Explicit title");
+    assert.deepEqual(wrappedRes.overwrite?.Arguments?.files, ["sample.txt"]);
+
+    // 1c. Desktop `read_file` is gated in strict mode -> `inspect`
+    const denyReadFile = runHook(
+      "pre-tool",
+      {
+        conversationId: `alias-readfile-${Date.now()}`,
+        workspacePaths: [tmpWs],
+        toolCall: { name: "read_file", args: { Path: path.join(tmpWs, "sample.txt") } }
+      },
+      { CODEMODE_MODE: "strict" }
+    );
+    assert.equal(denyReadFile.decision, "deny");
+    assert.match(denyReadFile.reason, /-> `inspect\(/);
+
+    // 2. Hook denial hints steer direct tools to the matching semantic alias
+    const convStrict = `alias-strict-${Date.now()}`;
+    const denyRead = runHook(
+      "pre-tool",
+      {
+        conversationId: convStrict,
+        workspacePaths: [tmpWs],
+        toolCall: { name: "view_file", args: { AbsolutePath: path.join(tmpWs, "sample.txt") } }
+      },
+      { CODEMODE_MODE: "strict" }
+    );
+    assert.equal(denyRead.decision, "deny");
+    assert.match(denyRead.reason, /-> `inspect\(/);
+
+    const denyEdit = runHook(
+      "pre-tool",
+      {
+        conversationId: convStrict,
+        workspacePaths: [tmpWs],
+        toolCall: { name: "edit_file", args: { Path: path.join(tmpWs, "sample.txt") } }
+      },
+      { CODEMODE_MODE: "strict" }
+    );
+    assert.equal(denyEdit.decision, "deny");
+    assert.match(denyEdit.reason, /-> `edit_files\(/);
+
+    const denyShell = runHook(
+      "pre-tool",
+      {
+        conversationId: convStrict,
+        workspacePaths: [tmpWs],
+        toolCall: { name: "run_command", args: { CommandLine: "echo hi" } }
+      },
+      { CODEMODE_MODE: "strict" }
+    );
+    assert.equal(denyShell.decision, "deny");
+    assert.match(denyShell.reason, /-> `run_checks\(/);
+
+    // 3. MCP server exposes and executes all semantic aliases
+    const child = spawn("node", [serverPath, "--data-dir", path.join(tmpWs, ".data")], {
+      cwd: tmpWs,
+      stdio: ["pipe", "pipe", "pipe"]
+    });
+    let buf = "";
+    const pending = new Map();
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      buf += chunk;
+      let idx;
+      while ((idx = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        const parsed = JSON.parse(line);
+        if (parsed.id !== undefined && pending.has(parsed.id)) {
+          pending.get(parsed.id)(parsed);
+          pending.delete(parsed.id);
+        }
+      }
+    });
+    let idSeq = 1;
+    const rpc = (method, params) =>
+      new Promise((resolve) => {
+        const id = idSeq++;
+        pending.set(id, resolve);
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+
+    try {
+      await rpc("initialize", { protocolVersion: "2025-03-26" });
+      const listRes = await rpc("tools/list", {});
+      const names = listRes.result.tools.map((t) => t.name);
+      for (const expected of ["inspect", "edit_files", "run_checks", "git_ops", "execute", "search", "configure"]) {
+        assert.ok(names.includes(expected), `Missing tool ${expected} in tools/list`);
+      }
+      const inspectSpec = listRes.result.tools.find((t) => t.name === "inspect");
+      assert.equal(inspectSpec.annotations.readOnlyHint, true);
+
+      const inspectRes = await rpc("tools/call", {
+        name: "inspect",
+        arguments: { title: "Read sample", cwd: tmpWs, code: `return (await read("sample.txt")).content.trim();` }
+      });
+      assert.equal(inspectRes.result.isError, false);
+      assert.match(inspectRes.result.content[0].text, /hello/);
+
+      // `inspect` strictly rejects writes & shell (enforcing readOnlyHint: true)
+      const inspectWriteRes = await rpc("tools/call", {
+        name: "inspect",
+        arguments: { title: "Attempt write in inspect", cwd: tmpWs, code: `await write({ path: "pwned.txt", content: "x" });` }
+      });
+      assert.equal(inspectWriteRes.result.isError, true);
+      assert.equal(fs.existsSync(path.join(tmpWs, "pwned.txt")), false);
+
+      const inspectShellRes = await rpc("tools/call", {
+        name: "inspect",
+        arguments: { title: "Attempt shell in inspect", cwd: tmpWs, code: `await shell("echo nope");` }
+      });
+      assert.equal(inspectShellRes.result.isError, true);
+
+      // Parallel `Promise.all` edit + failure awaits in-flight writes before rollback
+      const parallelFailRes = await rpc("tools/call", {
+        name: "edit_files",
+        arguments: {
+          title: "Parallel edit rollback safety",
+          cwd: tmpWs,
+          code: `await Promise.all([write({ path: "race.txt", content: "bad" }), Promise.reject(new Error("boom"))]);`
+        }
+      });
+      assert.equal(parallelFailRes.result.isError, true);
+      assert.equal(fs.existsSync(path.join(tmpWs, "race.txt")), false);
+
+      const editRes = await rpc("tools/call", {
+        name: "edit_files",
+        arguments: { title: "Edit sample", cwd: tmpWs, code: `await edit({ path: "sample.txt", oldString: "hello", newString: "world" }); return "ok";` }
+      });
+      assert.equal(editRes.result.isError, false);
+      assert.equal(fs.readFileSync(path.join(tmpWs, "sample.txt"), "utf8").trim(), "world");
+
+      const checkRes = await rpc("tools/call", {
+        name: "run_checks",
+        arguments: { title: "Check echo", cwd: tmpWs, code: `return (await shell("echo alias-ok")).stdout.trim();` }
+      });
+      assert.equal(checkRes.result.isError, false);
+      assert.match(checkRes.result.content[0].text, /alias-ok/);
+
+      const gitRes = await rpc("tools/call", {
+        name: "git_ops",
+        arguments: { title: "Git status", cwd: tmpWs, code: `return await git.status();` }
+      });
+      assert.equal(gitRes.result.isError, false);
+    } finally {
+      child.kill();
+    }
+
+    logPass("Semantic tool aliases (inspect, edit_files, run_checks, git_ops) + hook steering");
+  } finally {
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+}
+
 await testUtf8BudgetTraceCompressionScopedStateAndCli();
+await testSemanticToolAliasesAndHookRouting();
 console.log("All checks passed!");

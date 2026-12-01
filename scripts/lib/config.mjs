@@ -22,6 +22,9 @@ export const DEFAULT_CONFIG = Object.freeze({
 });
 
 export function getRuntimeTempDir() {
+  if (process.env.CODEMODE_TEMP_DIR) {
+    return path.resolve(process.env.CODEMODE_TEMP_DIR);
+  }
   return path.join(os.tmpdir(), "antigravity-codemode-streaks");
 }
 

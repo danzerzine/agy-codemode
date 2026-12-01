@@ -235,7 +235,7 @@ class StdioMcpClient {
     await this.request("initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
-      clientInfo: { name: "antigravity-codemode-bridge", version: "1.4.0" }
+      clientInfo: { name: "antigravity-codemode-bridge", version: "1.4.1" }
     });
     this.notify("notifications/initialized", {});
   }
@@ -441,7 +441,7 @@ class HttpMcpClient {
     await this._rpc("initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
-      clientInfo: { name: "antigravity-codemode-bridge", version: "1.4.0" }
+      clientInfo: { name: "antigravity-codemode-bridge", version: "1.4.1" }
     });
     await this._rpc("notifications/initialized", {}, true).catch(() => {});
     this.initialized = true;

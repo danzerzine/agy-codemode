@@ -6,7 +6,7 @@ description: >-
 
 # CodeMode v1.4 Orchestration Guide
 
-Use `codemode_runtime` (`execute`, `search`, `configure`) to collapse multi-turn tool chains into one deterministic, transactional JavaScript/TypeScript program while keeping Google Antigravity Desktop informative via `title` and `files`.
+Use `codemode_runtime` semantic runners (`inspect`, `edit_files`, `run_checks`, `git_ops`, `execute`, plus `search` and `configure`) to collapse multi-turn tool chains into one deterministic, transactional JavaScript/TypeScript program. Always pick the matching semantic tool name and pair multi-step phases with `update_focus` + `title`/`files` so Antigravity Desktop displays clear activity rows instead of a wall of `execute`.
 
 ## Core Workflows
 

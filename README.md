@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/logo.svg" width="96" height="96" alt="agy-codemode logo" />
-  <h1>agy-codemode v1.4</h1>
-  <p><strong>CodeMode plugin for Google Antigravity</strong> — batch workspace, Git, shell, and MCP calls into one atomic JavaScript/TypeScript turn with rich Desktop UI visibility.</p>
+  <h1>agy-codemode v1.4.1</h1>
+  <p><strong>CodeMode plugin for Google Antigravity</strong> — batch workspace, Git, shell, and MCP calls into one atomic JavaScript/TypeScript turn with clear semantic Desktop UI labels.</p>
 
   <p>
     <a href="README.md"><strong>English</strong></a> ·
@@ -11,19 +11,14 @@
     <a href="CHANGELOG.md">Changelog</a>
   </p>
 
-  <p>
-    <img src="https://img.shields.io/badge/Antigravity-Plugin%20v1.4.0-blue" alt="Antigravity Plugin v1.4.0" />
-    <img src="https://img.shields.io/badge/Node.js-18%2B-339933?logo=node.js&logoColor=white" alt="Node.js 18+" />
-    <img src="https://img.shields.io/badge/Dependencies-0-brightgreen" alt="Zero Dependencies" />
-    <img src="https://img.shields.io/badge/License-MIT-yellow" alt="MIT License" />
-  </p>
+  <p><code>Antigravity Plugin v1.4.1</code> · <code>Node.js 18+</code> · <code>0 Dependencies</code> · <code>MIT</code></p>
 </div>
 
 ---
 
 ## Highlights in v1.4
 
-- **Clear Antigravity Desktop Activity**: Eliminates opaque `codemode execute` walls via `title` & `files` schema fields, `<1ms` automatic code-to-title synthesis in `PreToolUse`, live MCP `notifications/progress` updates, and a first-line `[CodeMode · <title>]` touched-files digest.
+- **Clear Antigravity Desktop Activity**: Replaces opaque `execute · codemode_runtime` walls with semantic MCP tool aliases (`inspect`, `edit_files`, `run_checks`, `git_ops`, `execute`), `update_focus` phase pairing, single-batch anti-fan-out rules, `title` & `files` auto-inference in `PreToolUse`, live MCP `notifications/progress`, and a first-line `[CodeMode · <title>]` touched-files digest.
 - **`hybrid` Enforcement Mode (Default)**: Permits 1 fast-path read-only call with zero hook denial penalty while gating mutating calls and multi-read chains into `execute`.
 - **Atomic File Transactions & `dryRun` Diffs**: Automatically rolls back modified/created files if an `execute` script throws; `dryRun: true` previews unified diffs in memory without touching disk.
 - **3-Stage Fuzzy `edit()` + Built-in `outline()`, `readMany()`, `git.*`**: Tolerates whitespace/indentation drift, reports closest line numbers on miss, and maps symbols without external LSP overhead.
