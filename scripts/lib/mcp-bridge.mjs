@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -24,6 +25,15 @@ function readJsonFile(filePath) {
   } catch {
     return null;
   }
+}
+
+function specSignatureHash(spec) {
+  const clean = {
+    command: spec?.command || "",
+    args: spec?.args || [],
+    url: spec?.url || spec?.serverUrl || ""
+  };
+  return crypto.createHash("sha1").update(JSON.stringify(clean)).digest("hex").slice(0, 12);
 }
 
 /**
@@ -142,19 +152,36 @@ export function jsonSchemaToTs(schema, depth = 0) {
 }
 
 class StdioMcpClient {
-  constructor(serverName, spec) {
+  constructor(serverName, spec, { idleTimeoutMs = 300_000, onIdleClose } = {}) {
     this.serverName = serverName;
     this.spec = spec;
     this.child = null;
     this.nextId = 1;
     this.pending = new Map();
-    this.buffer = "";
+    this.rawBuffer = Buffer.alloc(0);
     this.readyPromise = null;
     this.isSerena = isSerenaSpec(serverName, spec);
     this.boundProject = spec._workspaceRoot ? path.resolve(spec._workspaceRoot) : null;
+    this.idleTimeoutMs = idleTimeoutMs;
+    this.onIdleClose = onIdleClose;
+    this.idleTimer = null;
+  }
+
+  _touchIdle() {
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    if (this.idleTimeoutMs > 0) {
+      this.idleTimer = setTimeout(() => {
+        if (this.pending.size === 0) {
+          this.close();
+          if (typeof this.onIdleClose === "function") this.onIdleClose();
+        }
+      }, this.idleTimeoutMs);
+      this.idleTimer.unref?.();
+    }
   }
 
   async connect() {
+    this._touchIdle();
     if (this.readyPromise) return this.readyPromise;
     this.readyPromise = this._start();
     return this.readyPromise;
@@ -195,10 +222,11 @@ class StdioMcpClient {
       stdio: ["pipe", "pipe", "pipe"]
     });
 
-    this.child.stdout.setEncoding("utf8");
+    // Binary Buffer framing prevents O(N^2) UTF-8 re-encoding & split surrogate corruption on large LSP payloads
     this.child.stdout.on("data", (chunk) => this._onData(chunk));
     this.child.on("error", (err) => this._failAll(err));
     this.child.on("close", (code) => {
+      if (this.idleTimer) clearTimeout(this.idleTimer);
       this._failAll(new Error(`Upstream MCP server "${this.serverName}" exited (${code}).`));
       this.readyPromise = null;
       this.child = null;
@@ -207,36 +235,43 @@ class StdioMcpClient {
     await this.request("initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
-      clientInfo: { name: "antigravity-codemode-bridge", version: "1.3.0" }
+      clientInfo: { name: "antigravity-codemode-bridge", version: "1.4.0" }
     });
     this.notify("notifications/initialized", {});
   }
 
   _onData(chunk) {
-    this.buffer += chunk;
-    while (true) {
-      if (this.buffer.startsWith("Content-Length:")) {
-        const headerEnd = this.buffer.indexOf("\r\n\r\n");
+    const incoming = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    this.rawBuffer =
+      this.rawBuffer.length === 0 ? incoming : Buffer.concat([this.rawBuffer, incoming]);
+
+    while (this.rawBuffer.length > 0) {
+      const preview = this.rawBuffer
+        .subarray(0, Math.min(this.rawBuffer.length, 32))
+        .toString("utf8");
+
+      if (preview.startsWith("Content-Length:")) {
+        const headerEnd = this.rawBuffer.indexOf("\r\n\r\n");
         if (headerEnd === -1) break;
-        const match = /Content-Length:\s*(\d+)/i.exec(this.buffer.slice(0, headerEnd));
+        const headerStr = this.rawBuffer.subarray(0, headerEnd).toString("utf8");
+        const match = /Content-Length:\s*(\d+)/i.exec(headerStr);
         if (!match) {
-          this.buffer = this.buffer.slice(headerEnd + 4);
+          this.rawBuffer = this.rawBuffer.subarray(headerEnd + 4);
           continue;
         }
         const byteLen = Number(match[1]);
-        const bodyStart = headerEnd + 4;
-        const remainingBuf = Buffer.from(this.buffer.slice(bodyStart), "utf8");
-        if (remainingBuf.length < byteLen) break;
-        const jsonText = remainingBuf.subarray(0, byteLen).toString("utf8");
-        this.buffer = remainingBuf.subarray(byteLen).toString("utf8");
+        const totalNeeded = headerEnd + 4 + byteLen;
+        if (this.rawBuffer.length < totalNeeded) break;
+        const jsonText = this.rawBuffer.subarray(headerEnd + 4, totalNeeded).toString("utf8");
+        this.rawBuffer = this.rawBuffer.subarray(totalNeeded);
         this._dispatchJson(jsonText);
         continue;
       }
 
-      const nl = this.buffer.indexOf("\n");
+      const nl = this.rawBuffer.indexOf(0x0a); // '\n'
       if (nl === -1) break;
-      const line = this.buffer.slice(0, nl).trim();
-      this.buffer = this.buffer.slice(nl + 1);
+      const line = this.rawBuffer.subarray(0, nl).toString("utf8").trim();
+      this.rawBuffer = this.rawBuffer.subarray(nl + 1);
       if (line.startsWith("{")) {
         this._dispatchJson(line);
       }
@@ -254,6 +289,7 @@ class StdioMcpClient {
       const { resolve, reject, timer } = this.pending.get(msg.id);
       clearTimeout(timer);
       this.pending.delete(msg.id);
+      this._touchIdle();
       if (msg.error) {
         reject(new Error(msg.error.message || JSON.stringify(msg.error)));
       } else {
@@ -277,6 +313,7 @@ class StdioMcpClient {
   }
 
   request(method, params, timeoutMs = 60_000) {
+    this._touchIdle();
     return new Promise((resolve, reject) => {
       if (!this.child || !this.child.stdin.writable) {
         reject(new Error(`MCP server "${this.serverName}" stdin is not writable.`));
@@ -305,6 +342,10 @@ class StdioMcpClient {
   }
 
   close() {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
     if (this.child) {
       try {
         this.child.kill("SIGTERM");
@@ -335,7 +376,7 @@ class HttpMcpClient {
     const headers = {
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
-      "User-Agent": "Antigravity-CodeMode/1.3"
+      "User-Agent": "Antigravity-CodeMode/1.4"
     };
     if (this.spec.headers && typeof this.spec.headers === "object") {
       for (const [k, v] of Object.entries(this.spec.headers)) {
@@ -385,7 +426,9 @@ class HttpMcpClient {
     }
 
     if (!res.ok && !msg) {
-      throw new Error(`HTTP MCP server "${this.serverName}" returned HTTP ${res.status}: ${text.slice(0, 200)}`);
+      throw new Error(
+        `HTTP MCP server "${this.serverName}" returned HTTP ${res.status}: ${text.slice(0, 200)}`
+      );
     }
     if (msg?.error) {
       throw new Error(msg.error.message || JSON.stringify(msg.error));
@@ -398,7 +441,7 @@ class HttpMcpClient {
     await this._rpc("initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
-      clientInfo: { name: "antigravity-codemode-bridge", version: "1.3.0" }
+      clientInfo: { name: "antigravity-codemode-bridge", version: "1.4.0" }
     });
     await this._rpc("notifications/initialized", {}, true).catch(() => {});
     this.initialized = true;
@@ -419,12 +462,36 @@ class HttpMcpClient {
 }
 
 export class McpBridge {
-  constructor({ workspaceRoot, selfScriptPath, onTrace } = {}) {
+  constructor({ workspaceRoot, selfScriptPath, dataDir, idleTimeoutMs = 300_000, onTrace } = {}) {
     this.workspaceRoot = workspaceRoot || process.cwd();
     this.selfScriptPath = selfScriptPath ? path.resolve(selfScriptPath) : "";
+    this.dataDir = dataDir || null;
+    this.idleTimeoutMs = idleTimeoutMs;
     this.onTrace = onTrace;
-    this.clients = new Map();
-    this.cachedTools = new Map();
+    this.clients = new Map(); // poolKey -> client
+    this.cachedTools = new Map(); // serverKey -> tools[]
+    this.diskSchemaCache = this._loadDiskSchemaCache();
+  }
+
+  _diskCachePath() {
+    return this.dataDir ? path.join(this.dataDir, "mcp-catalog-cache.json") : null;
+  }
+
+  _loadDiskSchemaCache() {
+    const fp = this._diskCachePath();
+    if (!fp) return {};
+    return readJsonFile(fp) || {};
+  }
+
+  _saveDiskSchemaCache() {
+    const fp = this._diskCachePath();
+    if (!fp) return;
+    try {
+      fs.mkdirSync(path.dirname(fp), { recursive: true });
+      fs.writeFileSync(fp, JSON.stringify(this.diskSchemaCache), "utf8");
+    } catch {
+      // ignore read-only dataDir
+    }
   }
 
   discoverServerSpecs() {
@@ -468,10 +535,18 @@ export class McpBridge {
       addFromConfig(path.join(home, ".gemini", "config", "mcp_config.json"));
 
       const globalPluginsDir = path.join(home, ".gemini", "config", "plugins");
-      this._scanPluginsDir(globalPluginsDir, path.join(home, ".gemini", "config", "plugin-data"), addFromConfig);
+      this._scanPluginsDir(
+        globalPluginsDir,
+        path.join(home, ".gemini", "config", "plugin-data"),
+        addFromConfig
+      );
 
       const wsPluginsDir = path.join(this.workspaceRoot, ".agents", "plugins");
-      this._scanPluginsDir(wsPluginsDir, path.join(this.workspaceRoot, ".agents", "plugin-data"), addFromConfig);
+      this._scanPluginsDir(
+        wsPluginsDir,
+        path.join(this.workspaceRoot, ".agents", "plugin-data"),
+        addFromConfig
+      );
 
       addFromConfig(path.join(this.workspaceRoot, ".mcp.json"));
       addFromConfig(path.join(this.workspaceRoot, ".agents", "mcp_config.json"));
@@ -509,22 +584,39 @@ export class McpBridge {
     }
   }
 
-  _getClient(serverName, spec) {
-    if (this.clients.has(serverName)) {
-      return this.clients.get(serverName);
+  _getClient(serverName, spec, poolKey = serverName) {
+    if (this.clients.has(poolKey)) {
+      return this.clients.get(poolKey);
     }
+    // Cap concurrent per-worktree instances for the same server at 3 to avoid RAM bloat
+    const sameServerKeys = [...this.clients.keys()].filter(
+      (k) => k === serverName || k.startsWith(`${serverName}::`)
+    );
+    if (sameServerKeys.length >= 3) {
+      const oldestKey = sameServerKeys[0];
+      this.clients.get(oldestKey)?.close();
+      this.clients.delete(oldestKey);
+    }
+
     const specWithWs = { ...spec, _workspaceRoot: this.workspaceRoot };
     const client =
       specWithWs.url || specWithWs.serverUrl
         ? new HttpMcpClient(serverName, specWithWs)
-        : new StdioMcpClient(serverName, specWithWs);
-    this.clients.set(serverName, client);
+        : new StdioMcpClient(serverName, specWithWs, {
+            idleTimeoutMs: this.idleTimeoutMs,
+            onIdleClose: () => {
+              this.clients.delete(poolKey);
+            }
+          });
+    this.clients.set(poolKey, client);
     return client;
   }
 
   /**
    * Ensures Serena is automatically pointed at `this.workspaceRoot` whenever the user
    * opens or switches projects in Desktop Antigravity — zero manual `activate_project` needed.
+   * For single-project Serena instances without `activate_project`, keeps a separate worktree-scoped
+   * pool entry (`serverKey::targetProject`) instead of thrashing/killing parallel `/swarm` workers!
    */
   async _ensureSerenaProjectReady(serverKey, spec, client, tools, requestedTool, onTrace) {
     const targetProject = this.workspaceRoot ? path.resolve(this.workspaceRoot) : null;
@@ -570,7 +662,6 @@ export class McpBridge {
       }
       await client.callTool("activate_project", { [paramKey]: targetProject });
       client.boundProject = targetProject;
-      // Refresh tool list in case Serena unlocks project-scoped tools after activation
       try {
         const refreshed = await client.listTools();
         this.cachedTools.set(serverKey, refreshed);
@@ -580,16 +671,14 @@ export class McpBridge {
       }
     }
 
-    // Single-project Serena context without `activate_project` tool (e.g., `--context ide`):
-    // cleanly restart stdio worker bound to the new project folder!
+    // Single-project Serena without `activate_project` (e.g. `--context ide`):
+    // spawn/reuse a dedicated pool entry keyed by `serverKey::targetProject` so parallel worktrees coexist!
     if (client instanceof StdioMcpClient) {
-      client.close();
-      this.clients.delete(serverKey);
-      this.cachedTools.delete(serverKey);
-      const freshClient = this._getClient(serverKey, spec);
-      const freshTools = await freshClient.listTools();
+      const scopedPoolKey = `${serverKey}::${targetProject}`;
+      const scopedClient = this._getClient(serverKey, spec, scopedPoolKey);
+      const freshTools = await scopedClient.listTools();
       this.cachedTools.set(serverKey, freshTools);
-      return { client: freshClient, tools: freshTools };
+      return { client: scopedClient, tools: freshTools };
     }
 
     return { client, tools };
@@ -604,18 +693,53 @@ export class McpBridge {
     return null;
   }
 
-  async catalog({ connectAll = true } = {}) {
+  _formatToolDescriptors(serverKey, tools) {
+    const jsServer = toJsIdentifier(serverKey);
+    return tools.map((t) => {
+      const jsTool = toJsIdentifier(t.name);
+      const inputTs = t.inputSchema ? jsonSchemaToTs(t.inputSchema) : "Record<string, unknown>";
+      const callExpr =
+        jsTool === t.name && jsServer === serverKey
+          ? `mcp.${jsServer}.${jsTool}`
+          : `mcpCall(${JSON.stringify(serverKey)}, ${JSON.stringify(t.name)}, args)`;
+      return {
+        path: `mcp.${jsServer}.${jsTool}`,
+        callable: callExpr,
+        server: serverKey,
+        tool: t.name,
+        namespace: "mcp",
+        description: t.description || `MCP tool ${t.name} on ${serverKey}`,
+        signature: `${jsTool}(args: ${inputTs}): Promise<{ text: string; structured: unknown; isError: boolean }>`
+      };
+    });
+  }
+
+  async catalog({ connectAll = true, refresh = false } = {}) {
     const specs = this.discoverServerSpecs();
     const descriptors = [];
 
     for (const [serverKey, spec] of specs.entries()) {
       const jsServer = toJsIdentifier(serverKey);
-      if (!connectAll && !this.cachedTools.has(serverKey)) {
+      const sigHash = specSignatureHash(spec);
+      const diskEntry = !refresh ? this.diskSchemaCache[serverKey] : null;
+
+      if (!refresh && this.cachedTools.has(serverKey)) {
+        descriptors.push(...this._formatToolDescriptors(serverKey, this.cachedTools.get(serverKey)));
+        continue;
+      }
+
+      if (!refresh && diskEntry && diskEntry.hash === sigHash && Array.isArray(diskEntry.tools)) {
+        this.cachedTools.set(serverKey, diskEntry.tools);
+        descriptors.push(...this._formatToolDescriptors(serverKey, diskEntry.tools));
+        continue;
+      }
+
+      if (!connectAll) {
         descriptors.push({
           path: `mcp.${jsServer}.*`,
           server: serverKey,
           namespace: "mcp",
-          description: `Upstream MCP server "${serverKey}" (call search({ namespace: "mcp" }) to inspect tools).`,
+          description: `Upstream MCP server "${serverKey}" (call search({ namespace: "mcp", refresh: true }) to inspect tools).`,
           signature: `mcp.${jsServer}.<tool>(args?: Record<string, unknown>): Promise<McpCallResult>`
         });
         continue;
@@ -623,11 +747,8 @@ export class McpBridge {
 
       try {
         let client = this._getClient(serverKey, spec);
-        let tools = this.cachedTools.get(serverKey);
-        if (!tools) {
-          tools = await client.listTools();
-          this.cachedTools.set(serverKey, tools);
-        }
+        let tools = await client.listTools();
+        this.cachedTools.set(serverKey, tools);
         ({ client, tools } = await this._ensureSerenaProjectReady(
           serverKey,
           spec,
@@ -636,23 +757,13 @@ export class McpBridge {
           "__catalog__",
           null
         ));
-        for (const t of tools) {
-          const jsTool = toJsIdentifier(t.name);
-          const inputTs = t.inputSchema ? jsonSchemaToTs(t.inputSchema) : "Record<string, unknown>";
-          const callExpr =
-            jsTool === t.name && jsServer === serverKey
-              ? `mcp.${jsServer}.${jsTool}`
-              : `mcpCall(${JSON.stringify(serverKey)}, ${JSON.stringify(t.name)}, args)`;
-          descriptors.push({
-            path: `mcp.${jsServer}.${jsTool}`,
-            callable: callExpr,
-            server: serverKey,
-            tool: t.name,
-            namespace: "mcp",
-            description: t.description || `MCP tool ${t.name} on ${serverKey}`,
-            signature: `${jsTool}(args: ${inputTs}): Promise<{ text: string; structured: unknown; isError: boolean }>`
-          });
-        }
+        this.diskSchemaCache[serverKey] = {
+          hash: sigHash,
+          updatedAt: Date.now(),
+          tools
+        };
+        this._saveDiskSchemaCache();
+        descriptors.push(...this._formatToolDescriptors(serverKey, tools));
       } catch (err) {
         descriptors.push({
           path: `mcp.${jsServer}`,
@@ -667,7 +778,7 @@ export class McpBridge {
     return descriptors;
   }
 
-  async call(requestedServer, requestedTool, args = {}, onTrace) {
+  async call(requestedServer, requestedTool, args = {}, onTrace, onProgress) {
     const specs = this.discoverServerSpecs();
     const serverKey = this.resolveServerKey(requestedServer, specs);
     if (!serverKey) {
@@ -717,6 +828,9 @@ export class McpBridge {
               .join(", ")
           : "";
       traceFn(`mcp.${serverKey}.${actualToolName}${argSummary ? ` [${argSummary}]` : ""}`);
+    }
+    if (typeof onProgress === "function") {
+      onProgress(`mcp ${serverKey}.${actualToolName}`);
     }
 
     const raw = await client.callTool(actualToolName, args);

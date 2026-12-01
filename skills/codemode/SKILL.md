@@ -1,75 +1,59 @@
 ---
 name: codemode
 description: >-
-  Orchestrate multi-file refactors, fan-out codebase searches, shell pipelines, and upstream MCP calls inside a single JavaScript CodeMode execution turn. Use whenever batching multiple tool operations or invoking /codemode.
+  Orchestrate multi-file refactors, structural code outlines, Git inspections, shell pipelines, and upstream MCP calls inside a single JavaScript/TypeScript CodeMode execution turn with clear Desktop UI labels.
 ---
 
-# CodeMode Orchestration Guide
+# CodeMode v1.4 Orchestration Guide
 
-Use `codemode_runtime` (`execute`, `search`, `configure`) to collapse multi-turn tool chains into a single, deterministic JavaScript program.
+Use `codemode_runtime` (`execute`, `search`, `configure`) to collapse multi-turn tool chains into one deterministic, transactional JavaScript/TypeScript program while keeping Google Antigravity Desktop informative via `title` and `files`.
 
 ## Core Workflows
 
-### 1. Fan-Out Discovery & Context Slicing
-Instead of calling `grep_search` and `view_file` across 10 separate turns, fan out inside one `execute` script and return only the distilled findings:
+### 1. Zero-LSP Structural Mapping + Batched Read
+Map large files with `outline()` and `readMany()` in one call instead of 10 sequential `view_file` turns:
 
 ```javascript
-const hits = await grep({ query: "authenticate", path: "src", includes: "*.ts" });
-const uniqueFiles = [...new Set(hits.matches.map((m) => m.file))].slice(0, 12);
-
-const summaries = await Promise.all(
-  uniqueFiles.map(async (file) => {
-    const doc = await read({ path: file });
-    const exports = doc.content
-      .split("\n")
-      .filter((line) => line.startsWith("export "))
-      .slice(0, 15);
-    return { file, exports };
-  })
+// Call execute with:
+// title: "Map symbols & exports across src/auth", files: ["src/auth"]
+const found = await glob({ pattern: "**/*.ts", path: "src/auth" });
+const maps = await Promise.all(
+  found.matches.slice(0, 15).map((file) => outline(file))
 );
-
-state.authFiles = uniqueFiles;
-return { hitCount: hits.matches.length, summaries };
+state.authMap = maps;
+return maps.map((m) => ({ path: m.path, symbols: m.symbols.slice(0, 10) }));
 ```
 
-### 2. Single-Call Multi-File Refactor + Verification
-Once you know the exact target strings from your discovery call, apply every file creation, edit, cleanup, and test check in **one** `execute` call:
+### 2. Transactional Multi-File Refactor + Test Verification
+All `write`, `edit`, and `multiEdit` operations inside `execute` are backed by an atomic rollback journal (and support `dryRun: true` for unified diff previews):
 
 ```javascript
-await shell({ command: "rm -f src/legacy-auth.ts" });
-
+// title: "Rename verifyLegacyToken -> verifySessionToken & run tests"
+// files: ["src/token-verifier.ts", "src/index.ts"]
 await write({
   path: "src/token-verifier.ts",
-  content: [
-    "export function verifyToken(token: string): boolean {",
-    "  return token.length > 16;",
-    "}",
-    ""
-  ].join("\n")
+  content: "export function verifySessionToken(token: string): boolean {\n  return token.length > 16;\n}\n"
 });
 
 await edit({
   path: "src/index.ts",
-  oldString: "import { legacyVerify } from './legacy-auth';",
-  newString: "import { verifyToken } from './token-verifier';"
+  oldString: "import { verifyLegacyToken } from './legacy-auth';",
+  newString: "import { verifySessionToken } from './token-verifier';"
 });
 
-const check = await shell({ command: "npm test -- --runInBand" });
-return {
-  ok: check.ok,
-  exitCode: check.exitCode,
-  tail: (check.stdout + "\n" + check.stderr).slice(-1500)
-};
+const status = await git.status();
+const check = await shell("npm test -- --runInBand");
+if (!check.ok) {
+  throw new Error("Tests failed — trigger automatic rollback: " + check.stderr.slice(-600));
+}
+return { branch: status.branch, modified: status.modified, testsOk: check.ok };
 ```
 
-### 3. Chaining Connected MCP Servers
-Discover connected MCP tools lazily with `search` (either as a standalone MCP tool or inside `execute`) and pipe outputs between MCP servers without intermediate LLM round-trips:
-
+### 3. Chaining Connected MCP Servers (Including Serena)
 ```javascript
-const githubTools = await search({ namespace: "mcp" });
-// Call any discovered upstream MCP server via mcp.<server>.<tool>(args):
-// const issues = await mcp.github.list_issues({ owner: "org", repo: "app", state: "open" });
-return githubTools;
+// title: "Query upstream MCP catalog"
+const mcpTools = await search({ namespace: "mcp" });
+return mcpTools;
 ```
 
-For complete parameter aliases (Antigravity native names, Claude Code names, and OpenCode shorthand) and sandbox limits, read `references/api-reference.md`.
+See `references/api-reference.md` for complete signatures, `dryRun`, `ifModified` caching, and fuzzy `edit` rules.

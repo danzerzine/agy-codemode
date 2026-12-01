@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { loadConfig, recordLastWorkspaceHint } from "./lib/config.mjs";
+import { getRuntimeTempDir, loadConfig, recordLastWorkspaceHint } from "./lib/config.mjs";
 
 const READ_ONLY_BUILTIN_TOOLS = new Set([
   "view_file",
@@ -29,6 +29,11 @@ function isCodemodeOwnTool(toolName) {
     toolName === "search" ||
     toolName === "configure"
   );
+}
+
+function isCodemodeExecuteTool(toolName) {
+  if (!toolName) return false;
+  return toolName.endsWith("codemode_runtime_execute") || toolName === "execute";
 }
 
 function isCodemodeCwdAwareTool(toolName) {
@@ -61,9 +66,103 @@ function expandHome(fp) {
 }
 
 /**
- * Detects whether a workspace path is an isolated Git worktree (where `.git` is a file
- * pointing to `gitdir: .../.git/worktrees/...`) or differs from the base project dir.
+ * Statically extracts target file paths and operations from a CodeMode JS snippet
+ * in < 1ms so Antigravity Desktop UI displays clear file/action info even when the LLM
+ * forgets to pass `title` or `files` explicitly!
  */
+export function inferDesktopSummaryFromCode(code) {
+  if (typeof code !== "string" || !code.trim()) {
+    return { title: null, files: [] };
+  }
+
+  const actions = [];
+  const files = new Set();
+
+  const addFile = (raw) => {
+    const cleaned = String(raw || "").trim();
+    if (!cleaned || cleaned.length > 120 || cleaned.includes("\n")) return;
+    if (/^[A-Za-z0-9_./~-]+$/.test(cleaned) && (cleaned.includes("/") || cleaned.includes("."))) {
+      files.add(cleaned);
+    }
+  };
+
+  // Detect file edits / writes
+  const writeMatches = [
+    ...code.matchAll(/\b(?:write|write_to_file|write_file)\s*\(\s*(?:\{[^}]*?\b(?:path|TargetFile|file_path)\s*:\s*["'`]([^"'`]+)["'`]|["'`]([^"'`]+)["'`])/g)
+  ];
+  if (writeMatches.length > 0) {
+    const fList = writeMatches.map((m) => m[1] || m[2]).filter(Boolean);
+    fList.forEach(addFile);
+    actions.push(`write ${fList.slice(0, 2).map((p) => path.basename(p)).join(", ") || "files"}`);
+  }
+
+  const editMatches = [
+    ...code.matchAll(/\b(?:edit|multiEdit|replace_file_content|multi_replace_file_content|edit_file)\s*\(\s*\{[^}]*?\b(?:path|TargetFile|file_path)\s*:\s*["'`]([^"'`]+)["'`]/g)
+  ];
+  if (editMatches.length > 0) {
+    const fList = editMatches.map((m) => m[1]).filter(Boolean);
+    fList.forEach(addFile);
+    actions.push(`edit ${fList.slice(0, 2).map((p) => path.basename(p)).join(", ")}`);
+  }
+
+  // Detect reads / outlines
+  const readMatches = [
+    ...code.matchAll(/\b(?:read|outline|view_file)\s*\(\s*(?:\{[^}]*?\b(?:path|AbsolutePath|file_path)\s*:\s*["'`]([^"'`]+)["'`]|["'`]([^"'`]+)["'`])/g)
+  ];
+  if (readMatches.length > 0) {
+    const fList = readMatches.map((m) => m[1] || m[2]).filter(Boolean);
+    fList.forEach(addFile);
+    actions.push(`read ${fList.slice(0, 2).map((p) => path.basename(p)).join(", ")}`);
+  }
+
+  // Detect grep / glob
+  const grepMatch = /\bgrep(?:_search)?\s*\(\s*(?:\{[^}]*?\b(?:query|Query|pattern)\s*:\s*["'`]([^"'`]+)["'`]|["'`]([^"'`]+)["'`])/.exec(
+    code
+  );
+  if (grepMatch) {
+    const q = (grepMatch[1] || grepMatch[2] || "").slice(0, 24);
+    actions.push(`grep "${q}"`);
+  }
+
+  const globMatch = /\b(?:glob|find_by_name)\s*\(\s*(?:\{[^}]*?\b(?:pattern|Pattern)\s*:\s*["'`]([^"'`]+)["'`]|["'`]([^"'`]+)["'`])/.exec(
+    code
+  );
+  if (globMatch) {
+    const pat = (globMatch[1] || globMatch[2] || "").slice(0, 24);
+    actions.push(`glob ${pat}`);
+  }
+
+  // Detect git.*
+  if (/\bgit\.(status|diff|log)\s*\(/.test(code)) {
+    actions.push("git inspect");
+  }
+
+  // Detect shell commands
+  const shellMatch = /\b(?:shell|bash|run_command)\s*\(\s*(?:\{[^}]*?\b(?:command|CommandLine)\s*:\s*["'`]([^"'`]+)["'`]|["'`]([^"'`]+)["'`])/.exec(
+    code
+  );
+  if (shellMatch) {
+    const cmd = (shellMatch[1] || shellMatch[2] || "").trim().split(/\s+/).slice(0, 3).join(" ");
+    actions.push(`shell "${cmd.slice(0, 28)}"`);
+  }
+
+  // Detect upstream MCP calls: mcp.<server>.<tool>(...)
+  const mcpMatches = [...code.matchAll(/\bmcp\.([A-Za-z0-9_$]+)\.([A-Za-z0-9_$]+)\s*\(/g)];
+  if (mcpMatches.length > 0) {
+    const mLabels = [...new Set(mcpMatches.map((m) => `${m[1]}.${m[2]}`))].slice(0, 2);
+    actions.push(`mcp ${mLabels.join(", ")}`);
+  }
+
+  if (actions.length === 0) {
+    return { title: null, files: [] };
+  }
+
+  return {
+    title: actions.slice(0, 4).join(" · "),
+    files: [...files].slice(0, 8)
+  };
+}
+
 function isIsolatedWorktreeOrDifferentRoot(wsPath) {
   if (!wsPath) return false;
   try {
@@ -82,9 +181,6 @@ function isIsolatedWorktreeOrDifferentRoot(wsPath) {
   return false;
 }
 
-/**
- * Checks hook payload metadata and transcript header for explicit read-only / MCP-less subagent hints.
- */
 function hasExplicitReadOnlySubagentMarker(payload) {
   const role = String(
     payload?.subagentType || payload?.subagentRole || payload?.agentName || ""
@@ -120,13 +216,14 @@ function hasExplicitReadOnlySubagentMarker(payload) {
 
 function getTrackerPath(conversationId) {
   const safeId = String(conversationId || "default").replace(/[^A-Za-z0-9_-]/g, "_");
-  return path.join(os.tmpdir(), "antigravity-codemode-streaks", `${safeId}.json`);
+  return path.join(getRuntimeTempDir(), `${safeId}.json`);
 }
 
 function readTracker(conversationId) {
   const fp = getTrackerPath(conversationId);
   const defaults = {
     streak: 0,
+    hybridReadsUsed: 0,
     hintsSent: 0,
     lastHintAtInvocation: -10,
     hasUsedCodemode: false,
@@ -171,151 +268,198 @@ function emitJson(obj) {
   process.exit(0);
 }
 
-const phase = process.argv[2] || "pre-tool";
-const payload = await readStdinJson();
-const workspacePaths = Array.isArray(payload.workspacePaths) ? payload.workspacePaths : [];
-const activeWorkspace = workspacePaths[0] ? path.resolve(workspacePaths[0]) : null;
-if (activeWorkspace) recordLastWorkspaceHint(activeWorkspace);
-const { config } = loadConfig({ workspaceRoot: activeWorkspace });
-const convId = payload.conversationId || "default";
+if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith("hooks-handler.mjs")) {
+  const phase = process.argv[2] || "pre-tool";
+  const payload = await readStdinJson();
+  const workspacePaths = Array.isArray(payload.workspacePaths) ? payload.workspacePaths : [];
+  const activeWorkspace = workspacePaths[0] ? path.resolve(workspacePaths[0]) : null;
+  const convId = payload.conversationId || "default";
+  if (activeWorkspace) recordLastWorkspaceHint(activeWorkspace, convId);
+  const { config } = loadConfig({ workspaceRoot: activeWorkspace });
 
-if (phase === "pre-tool") {
-  const toolName = payload?.toolCall?.name || "";
-  const toolArgs = payload?.toolCall?.args || {};
-  const tracker = readTracker(convId);
+  if (phase === "pre-tool") {
+    const toolName = payload?.toolCall?.name || "";
+    const toolArgs = payload?.toolCall?.args || {};
+    const tracker = readTracker(convId);
 
-  // 1. Calls to CodeMode itself: mark session as MCP-capable and auto-inject worktree `cwd` if omitted
-  if (isCodemodeOwnTool(toolName)) {
-    if (!tracker.hasUsedCodemode || tracker.strictReadDenials > 0) {
-      tracker.hasUsedCodemode = true;
-      tracker.strictReadDenials = 0;
-      tracker.mcpUnavailableSubagent = false;
-      writeTracker(convId, tracker);
+    // 1. Calls to CodeMode itself: mark session as MCP-capable, auto-inject `cwd`, and auto-synthesize `title`/`files` for Desktop UI when omitted!
+    if (isCodemodeOwnTool(toolName)) {
+      if (!tracker.hasUsedCodemode || tracker.strictReadDenials > 0 || tracker.hybridReadsUsed > 0) {
+        tracker.hasUsedCodemode = true;
+        tracker.strictReadDenials = 0;
+        tracker.hybridReadsUsed = 0;
+        tracker.mcpUnavailableSubagent = false;
+        writeTracker(convId, tracker);
+      }
+
+      const overwrite = {};
+      if (activeWorkspace && isCodemodeCwdAwareTool(toolName) && !toolArgs.cwd) {
+        overwrite.cwd = activeWorkspace;
+      }
+
+      if (
+        config.autoAnnotateDesktopTitle !== false &&
+        isCodemodeExecuteTool(toolName) &&
+        !toolArgs.title &&
+        typeof toolArgs.code === "string"
+      ) {
+        const inferred = inferDesktopSummaryFromCode(toolArgs.code);
+        if (inferred.title) {
+          overwrite.title = inferred.title;
+        }
+        if (!toolArgs.files && inferred.files.length > 0) {
+          overwrite.files = inferred.files;
+        }
+      }
+
+      if (Object.keys(overwrite).length > 0) {
+        emitJson({ decision: "allow", overwrite });
+      }
+
+      emitJson({ decision: "allow" });
     }
 
-    if (activeWorkspace && isCodemodeCwdAwareTool(toolName) && !toolArgs.cwd) {
+    if (config.mode === "off") {
+      emitJson({ decision: "allow" });
+    }
+
+    // 2. Hybrid mode: allow up to `hybridReadBudget` (default 1) fast-path read calls without penalty,
+    // while immediately gating mutating tools and multi-read chains into `execute`!
+    if (config.mode === "hybrid" && isWrappedTool(toolName, config.strictBlockMcp)) {
+      const isReadOnlyTool = READ_ONLY_BUILTIN_TOOLS.has(toolName);
+      if (isReadOnlyTool) {
+        if (tracker.mcpUnavailableSubagent || hasExplicitReadOnlySubagentMarker(payload)) {
+          emitJson({ decision: "allow" });
+        }
+        const budget = Number(config.hybridReadBudget ?? 1);
+        if ((tracker.hybridReadsUsed || 0) < budget) {
+          tracker.hybridReadsUsed = (tracker.hybridReadsUsed || 0) + 1;
+          writeTracker(convId, tracker);
+          emitJson({ decision: "allow" });
+        }
+      }
+
       emitJson({
-        decision: "allow",
-        overwrite: { cwd: activeWorkspace }
+        decision: "deny",
+        reason:
+          `[CodeMode hybrid] Batch multi-step reads, edits, shell commands, and MCP calls inside \`codemode_runtime\` -> \`execute({ title: "<what & which files>", code${
+            activeWorkspace ? `, cwd: ${JSON.stringify(activeWorkspace)}` : ""
+          } })\` so intermediate outputs stay out of context.`
+      });
+    }
+
+    // 3. Strict mode enforcement with automatic relaxation for read-only / MCP-less subagents
+    if (config.mode === "strict" && isWrappedTool(toolName, config.strictBlockMcp)) {
+      const isReadOnlyTool = READ_ONLY_BUILTIN_TOOLS.has(toolName);
+
+      if (isReadOnlyTool) {
+        if (tracker.mcpUnavailableSubagent || hasExplicitReadOnlySubagentMarker(payload)) {
+          if (!tracker.mcpUnavailableSubagent) {
+            tracker.mcpUnavailableSubagent = true;
+            writeTracker(convId, tracker);
+          }
+          emitJson({ decision: "allow" });
+        }
+
+        if (!tracker.hasUsedCodemode && tracker.strictReadDenials >= 1) {
+          tracker.mcpUnavailableSubagent = true;
+          writeTracker(convId, tracker);
+          emitJson({ decision: "allow" });
+        }
+
+        if (!tracker.hasUsedCodemode) {
+          tracker.strictReadDenials = (tracker.strictReadDenials || 0) + 1;
+          writeTracker(convId, tracker);
+          emitJson({
+            decision: "deny",
+            reason:
+              `[CodeMode strict] Direct call to "${toolName}" is disabled. Run reads/searches inside \`codemode_runtime\` -> \`execute({ title: "<short description>", code${
+                activeWorkspace ? `, cwd: ${JSON.stringify(activeWorkspace)}` : ""
+              } })\`. (If \`codemode_runtime\` is unavailable in this subagent, retry "${toolName}" once to unlock read-only fallback automatically.)`
+          });
+        }
+      }
+
+      emitJson({
+        decision: "deny",
+        reason:
+          `[CodeMode strict] Direct call to "${toolName}" is disabled because all tools are wrapped in CodeMode. ` +
+          `Invoke \`codemode_runtime\` -> \`execute({ title: "<short description>", code${
+            activeWorkspace ? `, cwd: ${JSON.stringify(activeWorkspace)}` : ""
+          } })\` to run workspace tools (\`read\`, \`outline\`, \`write\`, \`edit\`, \`multiEdit\`, \`list\`, \`glob\`, \`grep\`, \`git.*\`, \`shell\`, \`fetch\`) and MCP tools (\`mcp.<server>.<tool>(args)\`) inside a single JavaScript program.`
       });
     }
 
     emitJson({ decision: "allow" });
   }
 
-  if (config.mode === "off") {
-    emitJson({ decision: "allow" });
+  if (phase === "post-tool") {
+    const toolName = payload?.toolCall?.name || "";
+    const tracker = readTracker(convId);
+
+    if (isCodemodeOwnTool(toolName)) {
+      tracker.hasUsedCodemode = true;
+      tracker.strictReadDenials = 0;
+      tracker.hybridReadsUsed = 0;
+      tracker.streak = 0;
+      writeTracker(convId, tracker);
+    } else if (config.mode === "smart" && isWrappedTool(toolName, true)) {
+      tracker.streak = (tracker.streak || 0) + 1;
+      writeTracker(convId, tracker);
+    }
+
+    emitJson({});
   }
 
-  // 2. Strict mode enforcement with automatic relaxation for read-only / MCP-less subagents
-  if (config.mode === "strict" && isWrappedTool(toolName, config.strictBlockMcp)) {
-    const isReadOnlyTool = READ_ONLY_BUILTIN_TOOLS.has(toolName);
+  if (phase === "pre-invocation") {
+    const tracker = readTracker(convId);
+    const injectSteps = [];
 
-    if (isReadOnlyTool) {
-      // Immediate allow if explicit subagent metadata indicates read-only / MCP-less worker
-      if (tracker.mcpUnavailableSubagent || hasExplicitReadOnlySubagentMarker(payload)) {
-        if (!tracker.mcpUnavailableSubagent) {
-          tracker.mcpUnavailableSubagent = true;
-          writeTracker(convId, tracker);
+    // Reset single-turn hybrid fast-path read allowance on fresh user turn if previously clean
+    if (config.mode === "hybrid" && tracker.hybridReadsUsed > 0 && payload.invocationNum === 0) {
+      tracker.hybridReadsUsed = 0;
+    }
+
+    if (
+      activeWorkspace &&
+      !tracker.worktreeNotified &&
+      isIsolatedWorktreeOrDifferentRoot(activeWorkspace)
+    ) {
+      tracker.worktreeNotified = true;
+      injectSteps.push({
+        systemMessage: {
+          systemMessage: `[CodeMode] Isolated workspace/worktree detected: "${activeWorkspace}". Pass \`cwd: ${JSON.stringify(
+            activeWorkspace
+          )}\` and a descriptive \`title\` when calling \`codemode_runtime\` \`execute\` (auto-injected by PreToolUse when omitted).`,
+          metadata: { source: "codemode-worktree" }
         }
-        emitJson({ decision: "allow" });
-      }
+      });
+    }
 
-      // Deadlock-breaker: if this conversation has NEVER used CodeMode and already received a strict read denial,
-      // treat it as an MCP-less subagent (e.g. built-in `research`) and allow read-only tools automatically.
-      if (!tracker.hasUsedCodemode && tracker.strictReadDenials >= 1) {
-        tracker.mcpUnavailableSubagent = true;
-        writeTracker(convId, tracker);
-        emitJson({ decision: "allow" });
-      }
-
-      if (!tracker.hasUsedCodemode) {
-        tracker.strictReadDenials = (tracker.strictReadDenials || 0) + 1;
-        writeTracker(convId, tracker);
-        emitJson({
-          decision: "deny",
-          reason:
-            `[CodeMode strict] Direct call to "${toolName}" is disabled. Run reads/searches inside \`codemode_runtime\` -> \`execute({ code${
-              activeWorkspace ? `, cwd: ${JSON.stringify(activeWorkspace)}` : ""
-            } })\`. (If \`codemode_runtime\` is unavailable in this subagent, retry "${toolName}" once to unlock read-only fallback automatically.)`
+    if (config.mode === "smart") {
+      const invNum = typeof payload.invocationNum === "number" ? payload.invocationNum : 0;
+      const threshold = Number(config.streakThreshold || 2);
+      if (
+        tracker.streak >= threshold &&
+        (tracker.hintsSent || 0) < 3 &&
+        invNum - (tracker.lastHintAtInvocation ?? -10) >= 3
+      ) {
+        tracker.streak = 0;
+        tracker.hintsSent = (tracker.hintsSent || 0) + 1;
+        tracker.lastHintAtInvocation = invNum;
+        injectSteps.push({
+          systemMessage: {
+            systemMessage:
+              "[CodeMode] Multiple sequential tool calls detected. Prefer batching multi-step reads, searches, edits, shell commands, and MCP calls into a single `codemode_runtime` `execute({ title, code })` call so intermediate outputs stay out of context.",
+            metadata: { source: "codemode-plugin" }
+          }
         });
       }
     }
 
-    emitJson({
-      decision: "deny",
-      reason:
-        `[CodeMode strict] Direct call to "${toolName}" is disabled because all tools are wrapped in CodeMode. ` +
-        `Invoke \`codemode_runtime\` -> \`execute({ code${
-          activeWorkspace ? `, cwd: ${JSON.stringify(activeWorkspace)}` : ""
-        } })\` to run workspace tools (\`read\`, \`write\`, \`edit\`, \`multiEdit\`, \`list\`, \`glob\`, \`grep\`, \`shell\`, \`fetch\`) and MCP tools (\`mcp.<server>.<tool>(args)\`) inside a single JavaScript program.`
-    });
-  }
-
-  emitJson({ decision: "allow" });
-}
-
-if (phase === "post-tool") {
-  const toolName = payload?.toolCall?.name || "";
-  const tracker = readTracker(convId);
-
-  if (isCodemodeOwnTool(toolName)) {
-    tracker.hasUsedCodemode = true;
-    tracker.strictReadDenials = 0;
-    tracker.streak = 0;
     writeTracker(convId, tracker);
-  } else if (config.mode === "smart" && isWrappedTool(toolName, true)) {
-    tracker.streak = (tracker.streak || 0) + 1;
-    writeTracker(convId, tracker);
+    emitJson(injectSteps.length > 0 ? { injectSteps } : {});
   }
 
   emitJson({});
 }
-
-if (phase === "pre-invocation") {
-  const tracker = readTracker(convId);
-  const injectSteps = [];
-
-  // Notify worker once if operating inside an isolated Git worktree (/swarm or branch subagent)
-  if (
-    activeWorkspace &&
-    !tracker.worktreeNotified &&
-    isIsolatedWorktreeOrDifferentRoot(activeWorkspace)
-  ) {
-    tracker.worktreeNotified = true;
-    injectSteps.push({
-      systemMessage: {
-        systemMessage: `[CodeMode] Isolated workspace/worktree detected: "${activeWorkspace}". Pass \`cwd: ${JSON.stringify(
-          activeWorkspace
-        )}\` when calling \`codemode_runtime\` \`execute\` (auto-injected by PreToolUse when omitted).`,
-        metadata: { source: "codemode-worktree" }
-      }
-    });
-  }
-
-  if (config.mode === "smart") {
-    const invNum = typeof payload.invocationNum === "number" ? payload.invocationNum : 0;
-    const threshold = Number(config.streakThreshold || 2);
-    if (
-      tracker.streak >= threshold &&
-      (tracker.hintsSent || 0) < 3 &&
-      invNum - (tracker.lastHintAtInvocation ?? -10) >= 3
-    ) {
-      tracker.streak = 0;
-      tracker.hintsSent = (tracker.hintsSent || 0) + 1;
-      tracker.lastHintAtInvocation = invNum;
-      injectSteps.push({
-        systemMessage: {
-          systemMessage:
-            "[CodeMode] Multiple sequential tool calls detected. Prefer batching multi-step reads, searches, edits, shell commands, and MCP calls into a single `codemode_runtime` `execute({ code })` call so intermediate outputs stay out of context.",
-          metadata: { source: "codemode-plugin" }
-        }
-      });
-    }
-  }
-
-  writeTracker(convId, tracker);
-  emitJson(injectSteps.length > 0 ? { injectSteps } : {});
-}
-
-emitJson({});

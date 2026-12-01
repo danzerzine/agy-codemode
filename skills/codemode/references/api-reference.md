@@ -1,52 +1,33 @@
-# CodeMode JavaScript API Reference
+# CodeMode v1.4 JavaScript/TypeScript API Reference
 
 ## 1. Execution Model (`execute`)
 
-`execute({ code, cwd?, timeoutMs?, maxToolCalls? })` runs `code` as the body of an `async () => { ... }` function inside an isolated `node:vm` compartment:
-- **No ambient host authority**: `process`, `require`, `fs`, and `child_process` are absent inside guest scripts, and all exposed callable wrappers live inside the guest realm so `.constructor` cannot escape to the host realm.
-- **TypeScript tolerance**: Common TypeScript annotations (`: string`, `: number[]`, `interface ...`, `type ... = ...`, `as const`) are stripped automatically before execution.
-- **Session Notebook (`state`)**: Assign JSON-serializable values to `state.<key> = ...` to persist data across `execute` calls within the active session (up to 1 MB total).
-- **Execution Limits**:
-  - `timeoutMs`: default `60000` ms (max `300000` ms)
-  - `maxToolCalls`: default `200` nested tool calls per `execute` invocation
-  - `maxOutputBytes`: default `102400` bytes (100 KB) for the returned payload
+`execute({ title?, files?, code, cwd?, dryRun?, rollbackOnError?, timeoutMs?, maxToolCalls? })` runs `code` inside an isolated `node:vm` compartment:
+- **Desktop UI Clarity (`title` & `files`)**: Populate `title` and `files` so Google Antigravity Desktop displays human-readable progress, file badges, and first-line activity digests. If omitted, `PreToolUse` statically infers them from `code`, and live MCP `notifications/progress` events stream each nested call.
+- **Atomic File Transactions & `dryRun`**: Pre-write snapshots are captured automatically. If `code` throws an unhandled error, all modified and newly created files roll back atomically (`rollbackOnError: true` by default). Pass `dryRun: true` to execute against an in-memory overlay and return unified diffs without touching disk.
+- **Conversation-Scoped `state`**: Assign JSON values to `state.<key> = ...` (up to 1 MB, isolated per `conversationId`).
+- **UTF-8 Safe Context Budget**: `maxOutputBytes` (default `102400` bytes) safely slices at UTF-8 codepoint boundaries and collapses repetitive trace runs (`read ×20 [...]`).
 
-## 2. Built-in Workspace Tools
+## 2. Built-in Globals & `tools.*`
 
-Every built-in tool is available on `tools.<name>(...)` and as a top-level convenience function `<name>(...)`. Both CodeMode shorthand, Antigravity native names, and Claude Code names are accepted:
-
-| Canonical Call | Antigravity Alias | Claude Code Alias | Accepted Input Fields |
-| :--- | :--- | :--- | :--- |
-| `read(input)` | `tools.view_file` | `tools.Read` | `string` path OR `{ path \| AbsolutePath \| file_path, startLine?, endLine?, offset?, limit? }` |
-| `write(input)` | `tools.write_to_file` | `tools.Write` | `{ path \| TargetFile \| file_path, content \| CodeContent, overwrite? }` |
-| `edit(input)` | `tools.replace_file_content` | `tools.Edit` | `{ path \| TargetFile \| file_path, oldString \| TargetContent \| old_string, newString \| ReplacementContent \| new_string, replaceAll? \| AllowMultiple? \| replace_all? }` |
-| `multiEdit(input)` | `tools.multi_replace_file_content` | `tools.MultiEdit` | `{ path \| TargetFile \| file_path, edits \| ReplacementChunks: [{ oldString \| TargetContent \| old_string, newString \| ReplacementContent \| new_string, replaceAll? }] }` |
-| `list(input)` | `tools.list_dir` | `tools.LS` | `string` path OR `{ path \| DirectoryPath, recursive?, maxDepth? }` |
-| `glob(input)` | `tools.find_by_name` | `tools.Glob` | `string` pattern OR `{ pattern \| Pattern, path \| SearchDirectory, excludes?, extensions?, maxDepth?, maxResults? }` |
-| `grep(input)` | `tools.grep_search` | `tools.Grep` | `{ query \| Query \| pattern, path \| SearchPath, isRegex?, caseInsensitive?, includes?, maxResults? }` |
-| `shell(input)` | `tools.run_command` | `tools.Bash` | `string` command OR `{ command \| CommandLine, cwd \| Cwd, timeoutMs?, env? }` |
-| `fetch(input)` | `tools.read_url_content` | `tools.WebFetch` | `string` URL OR `{ url \| Url, method?, headers?, body?, maxBytes? }` |
+| Global / Call | Aliases | Input & Key Options |
+| :--- | :--- | :--- |
+| `read(input)` | `tools.view_file`, `tools.Read` | `string` OR `{ path, startLine?, endLine?, withLineNumbers?, ifModified? }` |
+| `readMany(input)` | `tools.readMany` | `string[]` OR `{ paths: string[], withLineNumbers?, ifModified? }` |
+| `outline(input)` | `tools.outline` | `string` OR `{ path }` -> `{ path, totalLines, symbols: [{ kind, name, line, signature }] }` |
+| `write(input)` | `tools.write_to_file`, `tools.Write` | `{ path, content, overwrite? }` (atomic temp + rename) |
+| `edit(input)` | `tools.replace_file_content`, `tools.Edit` | `{ path, oldString, newString, replaceAll? }` (exact -> trimmed -> indent-fuzzy + near-miss line hints) |
+| `multiEdit(input)` | `tools.multi_replace_file_content`, `tools.MultiEdit` | `{ path, edits: [{ oldString, newString, replaceAll? }] }` |
+| `list(input)` | `tools.list_dir`, `tools.LS` | `string` OR `{ path?, recursive?, maxDepth? }` |
+| `glob(input)` | `tools.find_by_name`, `tools.Glob` | `string` OR `{ pattern, path?, excludes?, extensions?, maxResults? }` |
+| `grep(input)` | `tools.grep_search`, `tools.Grep` | `string` OR `{ query, path?, isRegex?, caseInsensitive?, includes?, maxResults? }` |
+| `git.status()` | `tools.gitStatus` | Returns `{ ok, branch, clean, staged, modified, untracked }` |
+| `git.diff(opts?)` | `tools.gitDiff` | `string` path OR `{ path?, staged?, stat?, contextLines? }` |
+| `git.log(opts?)` | `tools.gitLog` | `{ limit?, path? }` -> `{ ok, commits: [{ hash, author, date, subject }] }` |
+| `shell(input)` | `tools.run_command`, `tools.Bash` | `string` OR `{ command, cwd?, timeoutMs?, env?, allowInDryRun? }` |
+| `fetch(input)` | `tools.read_url_content`, `tools.WebFetch` | `string` OR `{ url, method?, headers?, body?, maxBytes? }` |
 
 ## 3. Connected MCP Servers (`mcp.*` & `search`)
 
-CodeMode automatically discovers MCP servers configured in:
-- `<workspace>/.agents/mcp_config.json` (and `.mcp.json` if present)
-- `~/.gemini/config/mcp_config.json`
-- Other enabled Antigravity plugins (`~/.gemini/config/plugins/*/mcp_config.json` and `<workspace>/.agents/plugins/*/mcp_config.json`)
-
-### Discovery
-```javascript
-// List all built-in + MCP tools matching a query
-const found = await search({ query: "issue", namespace: "mcp" });
-return found;
-```
-
-### Calling an MCP Tool
-```javascript
-// Safe identifier form (hyphens normalized to underscores, original key also preserved):
-const res = await mcp.github.list_issues({ owner: "acme", repo: "web", state: "open" });
-
-// Explicit string form for dynamic server/tool names:
-const res2 = await mcpCall("github", "list_issues", { owner: "acme", repo: "web" });
-```
-Each MCP call resolves to `{ text, structured, raw, isError }` so scripts can parse `res.structured` (or `JSON.parse(res.text)`) directly without throwing on soft tool errors unless desired.
+- Discover tools lazily (backed by disk schema cache `mcp-catalog-cache.json`): `await search({ query: "symbol", namespace: "mcp", refresh: false })`.
+- Call upstream tools: `await mcp.<server>.<tool>(args)` or `await mcpCall(server, tool, args)` -> `{ text, structured, isError, raw }`.

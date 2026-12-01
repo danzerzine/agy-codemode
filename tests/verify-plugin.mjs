@@ -659,4 +659,407 @@ async function testSeamlessSerenaMultiProjectSwitching() {
 }
 
 await testSeamlessSerenaMultiProjectSwitching();
+
+
+async function testDesktopTitleAutoAnnotationAndProgressStreaming() {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), "cm-desktop-ui-"));
+  const hookScript = path.join(pluginRoot, "scripts", "hooks-handler.mjs");
+
+  const runHook = (phase, payload, envExtra = {}) => {
+    const res = spawnSync("node", [hookScript, phase], {
+      cwd: pluginRoot,
+      input: JSON.stringify(payload),
+      encoding: "utf8",
+      env: { ...process.env, ...envExtra }
+    });
+    assert.equal(res.status, 0, `Hook failed: ${res.stderr}`);
+    return JSON.parse(res.stdout.trim());
+  };
+
+  try {
+    // 1. PreToolUse auto-infers `title` and `files` from code when omitted by the LLM!
+    const inferredHook = runHook("pre-tool", {
+      conversationId: `desk-${Date.now()}`,
+      workspacePaths: [tmpWs],
+      toolCall: {
+        name: "mcp_codemode_runtime_execute",
+        args: {
+          code: `
+            const doc = await read("src/auth/token.ts");
+            await edit({ path: "src/auth/token.ts", oldString: "a", newString: "b" });
+            await shell("npm test");
+          `
+        }
+      }
+    });
+    assert.equal(inferredHook.decision, "allow");
+    assert.equal(inferredHook.overwrite.cwd, tmpWs);
+    assert.match(inferredHook.overwrite.title, /edit token\.ts/);
+    assert.match(inferredHook.overwrite.title, /read token\.ts/);
+    assert.match(inferredHook.overwrite.title, /shell "npm test"/);
+    assert.deepEqual(inferredHook.overwrite.files, ["src/auth/token.ts"]);
+
+    // 2. Preserves explicit LLM `title` when provided
+    const explicitHook = runHook("pre-tool", {
+      conversationId: `desk-exp-${Date.now()}`,
+      workspacePaths: [tmpWs],
+      toolCall: {
+        name: "mcp_codemode_runtime_execute",
+        args: {
+          title: "Custom user-visible title",
+          cwd: tmpWs,
+          code: `await read("src/index.ts");`
+        }
+      }
+    });
+    assert.equal(explicitHook.overwrite?.title, undefined);
+
+    // 3. Verify live MCP `notifications/progress` + first-line `[CodeMode · ...]` Desktop banner over stdio
+    fs.writeFileSync(path.join(tmpWs, "app.ts"), "export const v = 1;\n", "utf8");
+    const serverPath = path.join(pluginRoot, "scripts", "mcp-server.mjs");
+    const child = spawn("node", [serverPath, "--data-dir", path.join(tmpWs, ".data")], {
+      cwd: tmpWs,
+      stdio: ["pipe", "pipe", "pipe"]
+    });
+
+    const progressEvents = [];
+    let buf = "";
+    const pending = new Map();
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      buf += chunk;
+      let idx;
+      while ((idx = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        const parsed = JSON.parse(line);
+        if (parsed.method === "notifications/progress") {
+          progressEvents.push(parsed.params);
+        } else if (parsed.id !== undefined && pending.has(parsed.id)) {
+          pending.get(parsed.id)(parsed);
+          pending.delete(parsed.id);
+        }
+      }
+    });
+
+    let idSeq = 1;
+    const rpc = (method, params) =>
+      new Promise((resolve) => {
+        const id = idSeq++;
+        pending.set(id, resolve);
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+
+    try {
+      await rpc("initialize", { protocolVersion: "2025-03-26" });
+      const execRes = await rpc("tools/call", {
+        name: "execute",
+        _meta: { progressToken: "desk-tok-1" },
+        arguments: {
+          title: "Update version in app.ts",
+          files: ["app.ts"],
+          cwd: tmpWs,
+          code: `
+            await read("app.ts");
+            await edit({ path: "app.ts", oldString: "v = 1", newString: "v = 2" });
+            return "ok";
+          `
+        }
+      });
+      const text = execRes.result.content[0].text;
+      assert.ok(text.startsWith("[CodeMode · Update version in app.ts] Edited (1): app.ts · Read (1): app.ts"));
+      assert.ok(progressEvents.length >= 2, "Expected streaming progress notifications");
+      assert.ok(progressEvents.some((p) => p.progressToken === "desk-tok-1" && /edit app\.ts/.test(p.message)));
+    } finally {
+      child.kill("SIGTERM");
+    }
+
+    logPass("Desktop UI clarity (auto title/files hook inference + live notifications/progress + first-line file banner)");
+  } finally {
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+}
+
+async function testHybridModeFastPathAndGating() {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), "cm-hybrid-test-"));
+  const hookScript = path.join(pluginRoot, "scripts", "hooks-handler.mjs");
+  const convId = `hybrid-conv-${Date.now()}`;
+
+  const runHook = (phase, payload) => {
+    const res = spawnSync("node", [hookScript, phase], {
+      cwd: pluginRoot,
+      input: JSON.stringify(payload),
+      encoding: "utf8",
+      env: { ...process.env, CODEMODE_MODE: "hybrid" }
+    });
+    assert.equal(res.status, 0);
+    return JSON.parse(res.stdout.trim());
+  };
+
+  try {
+    // 1st read-only call is allowed directly (zero-penalty fast path)
+    const r1 = runHook("pre-tool", {
+      conversationId: convId,
+      workspacePaths: [tmpWs],
+      toolCall: { name: "view_file", args: { AbsolutePath: "a.ts" } }
+    });
+    assert.equal(r1.decision, "allow");
+
+    // 2nd consecutive read-only call is gated into CodeMode execute
+    const r2 = runHook("pre-tool", {
+      conversationId: convId,
+      workspacePaths: [tmpWs],
+      toolCall: { name: "grep_search", args: { Query: "foo" } }
+    });
+    assert.equal(r2.decision, "deny");
+    assert.match(r2.reason, /\[CodeMode hybrid\]/);
+
+    // Mutating call is always gated immediately even on fresh conversation
+    const m1 = runHook("pre-tool", {
+      conversationId: `hybrid-mut-${Date.now()}`,
+      workspacePaths: [tmpWs],
+      toolCall: { name: "edit_file", args: {} }
+    });
+    assert.equal(m1.decision, "deny");
+
+    logPass("Hybrid enforcement mode (1st read fast-path allow, 2nd read & mutations gated to CodeMode)");
+  } finally {
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+}
+
+async function testAtomicRollbackAndDryRunOverlay() {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), "cm-tx-test-"));
+  try {
+    const existingFile = path.join(tmpWs, "existing.ts");
+    const createdFile = path.join(tmpWs, "created.ts");
+    fs.writeFileSync(existingFile, "export const count = 1;\n", "utf8");
+
+    const engine = new CodeModeEngine({});
+
+    // 1. Atomic rollback when multi-file batch fails mid-flight
+    const failedRun = await engine.execute({
+      title: "Failing multi-file transaction",
+      cwd: tmpWs,
+      code: `
+        await edit({ path: "existing.ts", oldString: "count = 1", newString: "count = 999" });
+        await write({ path: "created.ts", content: "export const temp = true;\\n" });
+        throw new Error("Simulated test failure after modifying disk");
+      `
+    });
+    assert.equal(failedRun.isError, true);
+    assert.equal(fs.readFileSync(existingFile, "utf8"), "export const count = 1;\n", "existing.ts must roll back");
+    assert.equal(fs.existsSync(createdFile), false, "created.ts must be removed on rollback");
+    assert.match(failedRun.formatted, /Rolled back 2/);
+
+    // 2. dryRun: true stages edits in virtual memory, leaves disk untouched, and emits unified diff preview
+    const dry = await engine.execute({
+      title: "Preview refactor in dryRun",
+      cwd: tmpWs,
+      dryRun: true,
+      code: `
+        await edit({ path: "existing.ts", oldString: "count = 1", newString: "count = 42" });
+        const after = await read("existing.ts");
+        const sh = await shell("rm -rf existing.ts");
+        return { virtualText: after.content.trim(), shellSkipped: sh.skippedInDryRun };
+      `
+    });
+    assert.equal(dry.isError, false, dry.formatted);
+    assert.equal(dry.result.virtualText, "export const count = 42;");
+    assert.equal(dry.result.shellSkipped, true);
+    assert.equal(fs.readFileSync(existingFile, "utf8"), "export const count = 1;\n", "Disk must stay untouched in dryRun");
+    assert.match(dry.formatted, /Dry-Run Diff Preview/);
+    assert.match(dry.formatted, /-export const count = 1;/);
+    assert.match(dry.formatted, /\+export const count = 42;/);
+
+    logPass("Atomic transaction rollback on script error + zero-disk dryRun unified diff preview");
+  } finally {
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+}
+
+async function testFuzzyEditAndNearMissDiagnostics() {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), "cm-fuzzy-test-"));
+  try {
+    const target = path.join(tmpWs, "service.ts");
+    fs.writeFileSync(
+      target,
+      [
+        "export class AuthService {",
+        "  async validateUserSession(token: string) {",
+        "    if (!token) return false;   ",
+        "    return token.startsWith('ok_');",
+        "  }",
+        "}",
+        ""
+      ].join("\n"),
+      "utf8"
+    );
+
+    const engine = new CodeModeEngine({});
+
+    // 1. Fuzzy indentation + trailing-space tolerant edit
+    const okEdit = await engine.execute({
+      cwd: tmpWs,
+      code: `
+        const res = await edit({
+          path: "service.ts",
+          oldString: "async validateUserSession(token: string) {\\n  if (!token) return false;\\n  return token.startsWith('ok_');\\n}",
+          newString: "async validateUserSession(token: string) {\\n  if (!token) return false;\\n  return token.startsWith('v2_');\\n}"
+        });
+        const updated = await read("service.ts");
+        return { matchMode: res.matchMode, content: updated.content };
+      `
+    });
+    assert.equal(okEdit.isError, false, okEdit.formatted);
+    assert.equal(okEdit.result.matchMode, "indent-fuzzy");
+    assert.match(okEdit.result.content, /    return token\.startsWith\('v2_'\);/);
+
+    // 2. Near-miss line hint when oldString does not match
+    const missEdit = await engine.execute({
+      cwd: tmpWs,
+      code: `
+        await edit({
+          path: "service.ts",
+          oldString: "async validateUserSession(wrongParam: number) { return true; }",
+          newString: "// noop"
+        });
+      `
+    });
+    assert.equal(missEdit.isError, true);
+    assert.match(missEdit.formatted, /Closest match in file:\n  L1: export class AuthService/);
+    assert.match(missEdit.formatted, /L2:   async validateUserSession/);
+
+    logPass("3-stage fuzzy indentation edit + near-miss line hints on edit mismatch");
+  } finally {
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+}
+
+async function testOutlineReadManyGitAndMtimeCache() {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), "cm-builtins-v2-"));
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), "cm-builtins-data-"));
+  try {
+    spawnSync("git", ["init", "-q"], { cwd: tmpWs });
+    spawnSync("git", ["config", "user.email", "test@example.com"], { cwd: tmpWs });
+    spawnSync("git", ["config", "user.name", "Tester"], { cwd: tmpWs });
+
+    fs.writeFileSync(
+      path.join(tmpWs, "modA.ts"),
+      "export interface Config { port: number; }\nexport async function startServer(c: Config) { return c.port; }\n",
+      "utf8"
+    );
+    fs.writeFileSync(path.join(tmpWs, "modB.ts"), "export const VERSION = '1.4.0';\n", "utf8");
+    spawnSync("git", ["add", "."], { cwd: tmpWs });
+    spawnSync("git", ["commit", "-q", "-m", "initial commit"], { cwd: tmpWs });
+
+    fs.writeFileSync(path.join(tmpWs, "modB.ts"), "export const VERSION = '1.4.1';\n", "utf8");
+
+    const engine = new CodeModeEngine({ dataDir: tmpData });
+    const res = await engine.execute({
+      cwd: tmpWs,
+      sessionId: "sess-alpha",
+      code: `
+        const sym = await outline("modA.ts");
+        const batch = await readMany({ paths: ["modA.ts", "modB.ts"], withLineNumbers: true });
+        const secondReadCached = await read({ path: "modA.ts", ifModified: true });
+        const st = await git.status();
+        const lg = await git.log({ limit: 1 });
+        return {
+          symbolNames: sym.symbols.map((s) => s.name),
+          numberedFirstLine: batch.files[1].content.split("\\n")[0],
+          unchangedHit: Boolean(secondReadCached.unchanged),
+          modifiedFiles: st.modified,
+          lastCommit: lg.commits[0].subject
+        };
+      `
+    });
+    assert.equal(res.isError, false, res.formatted);
+    assert.deepEqual(res.result.symbolNames, ["Config", "startServer"]);
+    assert.equal(res.result.numberedFirstLine, "1: export const VERSION = '1.4.1';");
+    assert.equal(res.result.unchangedHit, true);
+    assert.deepEqual(res.result.modifiedFiles, ["modB.ts"]);
+    assert.equal(res.result.lastCommit, "initial commit");
+
+    logPass("Built-in outline(), readMany(withLineNumbers), mtime cache (ifModified), and structured git.*");
+  } finally {
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+}
+
+async function testUtf8BudgetTraceCompressionScopedStateAndCli() {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), "cm-utf8-cli-"));
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), "cm-utf8-data-"));
+  try {
+    fs.mkdirSync(path.join(tmpWs, ".agents"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpWs, ".agents", "codemode.json"),
+      JSON.stringify({ maxOutputBytes: 2400, compactOutput: true }),
+      "utf8"
+    );
+    for (let i = 0; i < 8; i++) {
+      fs.writeFileSync(path.join(tmpWs, `f${i}.txt`), "Привет мир ".repeat(80), "utf8");
+    }
+
+    const engine = new CodeModeEngine({ dataDir: tmpData });
+
+    // 1. Conversation-scoped state isolation
+    await engine.execute({ cwd: tmpWs, sessionId: "chat-1", code: `state.tag = "one";` });
+    await engine.execute({ cwd: tmpWs, sessionId: "chat-2", code: `state.tag = "two";` });
+    const s1 = await engine.execute({ cwd: tmpWs, sessionId: "chat-1", code: `return state.tag;` });
+    const s2 = await engine.execute({ cwd: tmpWs, sessionId: "chat-2", code: `return state.tag;` });
+    assert.equal(s1.result, "one");
+    assert.equal(s2.result, "two");
+
+    // 2. Trace compression (`read ×8`) + Cyrillic UTF-8 safe truncation without replacement char `\uFFFD` + template TS strip
+    const heavy = await engine.execute({
+      cwd: tmpWs,
+      code: `
+        const prefix = \`Префикс-\${"ТС" satisfies string}\`;
+        const docs = [];
+        for (let i = 0; i < 8; i++) {
+          const d = await read(\`f\${i}.txt\`);
+          docs.push(d.content);
+        }
+        return prefix + ":" + docs.join("|");
+      `
+    });
+    assert.equal(heavy.isError, false, heavy.formatted);
+    assert.match(heavy.formatted, /> read ×8 \[/);
+    assert.equal(heavy.formatted.includes("\uFFFD"), false, "Must never split multibyte Cyrillic UTF-8 codepoints");
+    assert.match(heavy.formatted, /in-sandbox →/);
+
+    // 3. Verify `scripts/cli.mjs doctor` and `stats`
+    const cliPath = path.join(pluginRoot, "scripts", "cli.mjs");
+    const docRun = spawnSync("node", [cliPath, "doctor"], {
+      cwd: tmpWs,
+      env: { ...process.env, PLUGIN_DATA: tmpData },
+      encoding: "utf8"
+    });
+    assert.equal(docRun.status, 0, docRun.stderr);
+    assert.match(docRun.stdout, /Environment Doctor/);
+
+    const statsRun = spawnSync("node", [cliPath, "stats"], {
+      cwd: tmpWs,
+      env: { ...process.env, PLUGIN_DATA: tmpData },
+      encoding: "utf8"
+    });
+    assert.equal(statsRun.status, 0, statsRun.stderr);
+    assert.match(statsRun.stdout, /Est\. Tokens Saved/);
+
+    logPass("UTF-8 safe Cyrillic truncation + trace ×N compression + scoped state + CLI doctor/stats");
+  } finally {
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+}
+
+await testDesktopTitleAutoAnnotationAndProgressStreaming();
+await testHybridModeFastPathAndGating();
+await testAtomicRollbackAndDryRunOverlay();
+await testFuzzyEditAndNearMissDiagnostics();
+await testOutlineReadManyGitAndMtimeCache();
+await testUtf8BudgetTraceCompressionScopedStateAndCli();
 console.log("All checks passed!");
