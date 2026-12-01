@@ -1,0 +1,26 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "codemode",
+  "displayName": "CodeMode",
+  "version": "1.3.1",
+  "description": "Wraps workspace and MCP tools into a single JavaScript CodeMode runtime on the standard 1x Antigravity agent (no 4x custom agents).",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Проанализируй архитектуру проекта и точки входа за один вызов CodeMode",
+    "Найди все TODO и FIXME по репозиторию и сгруппируй их по модулям через CodeMode",
+    "Покажи все доступные встроенные и MCP-инструменты в каталоге CodeMode"
+  ],
+  "author": {
+    "name": "CodeMode Contributors",
+    "url": "https://antigravity.google/docs/plugins/"
+  },
+  "license": "MIT",
+  "keywords": [
+    "codemode",
+    "mcp",
+    "sandbox",
+    "batching",
+    "refactoring",
+    "automation"
+  ]
+}

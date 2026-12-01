@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="24" y1="24" x2="232" y2="232" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="56" y1="64" x2="200" y2="192" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+  </defs>
+  <!-- 1:1 square icon with ~10% transparent padding, high contrast on Light & Dark themes -->
+  <rect x="24" y="24" width="208" height="208" rx="46" fill="url(#bg)" stroke="#475569" stroke-width="6"/>
+  <!-- Left curly brace -->
+  <path d="M92 78C80 78 74 84 74 96V114C74 122 68 128 58 128C68 128 74 134 74 142V160C74 172 80 178 92 178"
+        stroke="url(#accent)" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Right curly brace -->
+  <path d="M164 78C176 78 182 84 182 96V114C182 122 188 128 198 128C188 128 182 134 182 142V160C182 172 176 178 164 178"
+        stroke="url(#accent)" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Lightning bolt representing single-turn batched execution -->
+  <path d="M136 78L106 132H130L120 178L150 124H126L136 78Z"
+        fill="url(#accent)"/>
+</svg>
