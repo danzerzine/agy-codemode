@@ -777,7 +777,7 @@ async function testHybridModeFastPathAndGating() {
   };
 
   try {
-    // Default v2.0 hybridReadBudget = 1: 1st read allowed, 2nd read routed to `inspect`
+    // hybridReadBudget = 2: 1st & 2nd reads allowed, 3rd read routed to `inspect`
     const r1 = runHook("pre-tool", {
       conversationId: convId,
       workspacePaths: [tmpWs],
@@ -790,9 +790,16 @@ async function testHybridModeFastPathAndGating() {
       workspacePaths: [tmpWs],
       toolCall: { name: "read_file", args: { Path: "b.ts" } }
     });
-    assert.equal(r2.decision, "deny");
-    assert.match(r2.reason, /\[CodeMode hybrid\]/);
-    assert.match(r2.reason, /inspect\(/);
+    assert.equal(r2.decision, "allow");
+
+    const r3 = runHook("pre-tool", {
+      conversationId: convId,
+      workspacePaths: [tmpWs],
+      toolCall: { name: "grep_search", args: { Query: "foo" } }
+    });
+    assert.equal(r3.decision, "deny");
+    assert.match(r3.reason, /\[CodeMode hybrid\]/);
+    assert.match(r3.reason, /inspect\(/);
 
     // PreInvocation on a fresh user turn (invocationNum: 0) resets the hybrid fast-path budget
     runHook("pre-invocation", {
@@ -832,7 +839,7 @@ async function testHybridModeFastPathAndGating() {
     });
     assert.equal(m1.decision, "deny");
 
-    logPass("Hybrid enforcement mode (1 read + 1 edit fast-path, 2nd read/edit & run_command gated, fresh-turn reset)");
+    logPass("Hybrid enforcement mode (2 reads + 1 edit fast-path, 3rd read / 2nd edit & run_command gated, fresh-turn reset)");
   } finally {
     fs.rmSync(tmpWs, { recursive: true, force: true });
   }
@@ -1280,7 +1287,7 @@ async function testTokenOptimizationsAndSerenaReadOnlyInspect() {
   try {
     const { config } = loadConfig({ workspaceRoot: tmpWs, dataDir: tmpData });
     assert.equal(config.maxOutputBytes, 4800);
-    assert.equal(config.hybridReadBudget, 1);
+    assert.equal(config.hybridReadBudget, 2);
     const rulesLen = fs.readFileSync(path.join(pluginRoot, "rules", "AGENTS.md"), "utf8").length;
     assert.ok(rulesLen < 2000, `rules/AGENTS.md too large (${rulesLen} chars)`);
 

@@ -6,7 +6,7 @@ export const VALID_MODES = new Set(["hybrid", "strict", "smart", "off"]);
 
 export const DEFAULT_CONFIG = Object.freeze({
   mode: "hybrid", // "hybrid" | "strict" | "smart" | "off"
-  hybridReadBudget: 1, // 1 fast single-file/dir read allowed per turn before routing chains to inspect()
+  hybridReadBudget: 2, // 2 fast single-file/dir reads allowed per turn before routing chains to inspect()
   hybridEditBudget: 1, // 1 fast single-file edit/write allowed per turn before routing multi-edits to execute()
   timeoutMs: 60_000,
   maxToolCalls: 200,
