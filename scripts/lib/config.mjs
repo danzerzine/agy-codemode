@@ -6,15 +6,17 @@ export const VALID_MODES = new Set(["hybrid", "strict", "smart", "off"]);
 
 export const DEFAULT_CONFIG = Object.freeze({
   mode: "hybrid", // "hybrid" | "strict" | "smart" | "off"
-  hybridReadBudget: 1, // Direct read-only calls permitted per turn before gating in "hybrid" mode
+  hybridReadBudget: 1, // 1 fast single-file/dir read allowed per turn before routing chains to inspect()
+  hybridEditBudget: 1, // 1 fast single-file edit/write allowed per turn before routing multi-edits to execute()
   timeoutMs: 60_000,
   maxToolCalls: 200,
-  maxOutputBytes: 32_768,
+  maxOutputBytes: 4800,
   maxStateBytes: 1_048_576,
   allowOutsideWorkspace: false,
   strictBlockMcp: true,
   streakThreshold: 2,
   compactOutput: true,
+  suppressSuccessTrace: false,
   atomicTransactions: true,
   enableFileCache: true,
   mcpIdleTimeoutMs: 300_000,
@@ -201,25 +203,53 @@ export function saveConfig(updates, { scope = "workspace", workspaceRoot, dataDi
     }
     next.mode = updates.mode;
   }
-  if (typeof updates.hybridReadBudget === "number" && updates.hybridReadBudget >= 0 && updates.hybridReadBudget <= 10) {
+  if (
+    typeof updates.hybridReadBudget === "number" &&
+    updates.hybridReadBudget >= 0 &&
+    updates.hybridReadBudget <= 10
+  ) {
     next.hybridReadBudget = Math.floor(updates.hybridReadBudget);
   }
-  if (typeof updates.timeoutMs === "number" && updates.timeoutMs >= 1000 && updates.timeoutMs <= 300_000) {
+  if (
+    typeof updates.hybridEditBudget === "number" &&
+    updates.hybridEditBudget >= 0 &&
+    updates.hybridEditBudget <= 10
+  ) {
+    next.hybridEditBudget = Math.floor(updates.hybridEditBudget);
+  }
+  if (
+    typeof updates.timeoutMs === "number" &&
+    updates.timeoutMs >= 1000 &&
+    updates.timeoutMs <= 300_000
+  ) {
     next.timeoutMs = Math.floor(updates.timeoutMs);
   }
-  if (typeof updates.maxToolCalls === "number" && updates.maxToolCalls >= 1 && updates.maxToolCalls <= 2000) {
+  if (
+    typeof updates.maxToolCalls === "number" &&
+    updates.maxToolCalls >= 1 &&
+    updates.maxToolCalls <= 2000
+  ) {
     next.maxToolCalls = Math.floor(updates.maxToolCalls);
   }
-  if (typeof updates.maxOutputBytes === "number" && updates.maxOutputBytes >= 1024 && updates.maxOutputBytes <= 4_194_304) {
+  if (
+    typeof updates.maxOutputBytes === "number" &&
+    updates.maxOutputBytes >= 1024 &&
+    updates.maxOutputBytes <= 4_194_304
+  ) {
     next.maxOutputBytes = Math.floor(updates.maxOutputBytes);
   }
-  if (typeof updates.mcpIdleTimeoutMs === "number" && updates.mcpIdleTimeoutMs >= 5000 && updates.mcpIdleTimeoutMs <= 3_600_000) {
+  if (
+    typeof updates.mcpIdleTimeoutMs === "number" &&
+    updates.mcpIdleTimeoutMs >= 5000 &&
+    updates.mcpIdleTimeoutMs <= 3_600_000
+  ) {
     next.mcpIdleTimeoutMs = Math.floor(updates.mcpIdleTimeoutMs);
   }
   for (const boolKey of [
     "allowOutsideWorkspace",
     "strictBlockMcp",
     "compactOutput",
+    "suppressSuccessTrace",
     "atomicTransactions",
     "enableFileCache",
     "autoAnnotateDesktopTitle"

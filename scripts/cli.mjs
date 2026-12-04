@@ -29,15 +29,15 @@ function formatBytes(n) {
 }
 
 function printHelp() {
-  console.log(`agy-codemode v1.5.0 CLI
+  console.log(`agy-codemode v2.0.0 CLI
 
 Usage:
-  node scripts/cli.mjs doctor             Verify Node, ripgrep, git, configs & upstream MCP servers
-  node scripts/cli.mjs stats [--reset]    Show cumulative sandbox vs context token savings
-  node scripts/cli.mjs watch              Live real-time HUD of Desktop CodeMode file & shell actions
+  node scripts/cli.mjs doctor            Verify Node, ripgrep, git, configs & upstream MCP servers
+  node scripts/cli.mjs stats [--reset]   Show cumulative sandbox vs context token savings
+  node scripts/cli.mjs watch             Live real-time HUD of Desktop CodeMode file & shell actions
   node scripts/cli.mjs mode <mode> [--global]
-                                          Set mode: hybrid | strict | smart | off
-  node scripts/cli.mjs init               Initialize .agents/codemode.json in current workspace
+                                         Set mode: hybrid | strict | smart | off
+  node scripts/cli.mjs init              Initialize .agents/codemode.json in current workspace
 `);
 }
 
@@ -62,15 +62,15 @@ if (subcmd === "doctor") {
   });
   const mcpSpecs = bridge.discoverServerSpecs();
 
-  console.log("=== agy-codemode v1.5.0 Environment Doctor ===");
-  console.log(`  Plugin Root       : ${pluginRoot}`);
-  console.log(`  Global Install    : ${isInstalledGlobally ? `OK (${installedPluginDir})` : `Not linked at ${installedPluginDir}`}`);
-  console.log(`  Node.js Runtime   : v${nodeVer} (${nativeTs ? "native stripTypeScriptTypes" : "fallback TS lexer"})`);
-  console.log(`  Ripgrep (rg)      : ${rgOk ? "OK (accelerated grep)" : "Missing (using pure Node fallback)"}`);
-  console.log(`  Git CLI           : ${gitOk ? "OK" : "Missing"}`);
-  console.log(`  Workspace Root    : ${paths.workspaceRoot}`);
-  console.log(`  Active Config     : ${paths.activeSource} (mode=${config.mode}, atomicTx=${config.atomicTransactions})`);
-  console.log(`  Discovered MCPs   : ${mcpSpecs.size === 0 ? "(none)" : [...mcpSpecs.keys()].join(", ")}`);
+  console.log("=== agy-codemode v2.0.0 Environment Doctor ===");
+  console.log(`  Plugin Root     : ${pluginRoot}`);
+  console.log(`  Global Install  : ${isInstalledGlobally ? `OK (${installedPluginDir})` : `Not linked at ${installedPluginDir}`}`);
+  console.log(`  Node.js Runtime : v${nodeVer} (${nativeTs ? "native stripTypeScriptTypes" : "fallback TS lexer"})`);
+  console.log(`  Ripgrep (rg)    : ${rgOk ? "OK (accelerated grep + filesOnly)" : "Missing (using pure Node fallback)"}`);
+  console.log(`  Git CLI         : ${gitOk ? "OK" : "Missing"}`);
+  console.log(`  Workspace Root  : ${paths.workspaceRoot}`);
+  console.log(`  Active Config   : ${paths.activeSource} (mode=${config.mode}, readBudget=${config.hybridReadBudget}, editBudget=${config.hybridEditBudget}, maxOut=${config.maxOutputBytes}B)`);
+  console.log(`  Discovered MCPs : ${mcpSpecs.size === 0 ? "(none)" : [...mcpSpecs.keys()].join(", ")}`);
   process.exit(0);
 }
 
@@ -87,16 +87,16 @@ if (subcmd === "stats") {
       ? Math.max(0, Math.round(((s.totalSandboxBytes - s.totalReturnedBytes) / s.totalSandboxBytes) * 100))
       : 0;
 
-  console.log("=== agy-codemode Savings Telemetry ===");
-  console.log(`  Execute Runs          : ${s.runs}`);
-  console.log(`  Nested Calls Batched  : ${s.totalToolCalls}`);
-  console.log(`  Processed in Sandbox  : ${formatBytes(s.totalSandboxBytes)}`);
-  console.log(`  Returned to Context   : ${formatBytes(s.totalReturnedBytes)} (−${ratio}%)`);
-  console.log(`  Est. Tokens Saved     : ~${s.estimatedTokensSaved.toLocaleString()} tokens`);
-  console.log(`  Fuzzy Edits Rescued   : ${s.fuzzyEditsMatched}`);
-  console.log(`  Mtime Cache Hits      : ${s.cacheHits}`);
-  console.log(`  Atomic Rollbacks      : ${s.rollbacks}`);
-  if (s.updatedAt) console.log(`  Last Run              : ${s.updatedAt}`);
+  console.log("=== agy-codemode v2.0 Savings Telemetry ===");
+  console.log(`  Execute Runs        : ${s.runs}`);
+  console.log(`  Nested Calls Batched: ${s.totalToolCalls}`);
+  console.log(`  Processed in Sandbox: ${formatBytes(s.totalSandboxBytes)}`);
+  console.log(`  Returned to Context : ${formatBytes(s.totalReturnedBytes)} (−${ratio}%)`);
+  console.log(`  Est. Tokens Saved   : ~${s.estimatedTokensSaved.toLocaleString()} tokens`);
+  console.log(`  Fuzzy Edits Rescued : ${s.fuzzyEditsMatched}`);
+  console.log(`  Mtime Cache Hits    : ${s.cacheHits}`);
+  console.log(`  Atomic Rollbacks    : ${s.rollbacks}`);
+  if (s.updatedAt) console.log(`  Last Run            : ${s.updatedAt}`);
   process.exit(0);
 }
 
@@ -116,6 +116,9 @@ if (subcmd === "init") {
   const res = saveConfig(
     {
       mode: "hybrid",
+      hybridReadBudget: 1,
+      hybridEditBudget: 1,
+      maxOutputBytes: 4800,
       atomicTransactions: true,
       compactOutput: true,
       autoAnnotateDesktopTitle: true

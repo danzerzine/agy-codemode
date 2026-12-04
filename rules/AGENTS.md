@@ -1,23 +1,11 @@
-# CodeMode Policy (1x Agent, Token-First)
+# CodeMode Policy (v2.0, Single-Turn Token-First)
 
-Workspace file, search, Git, shell, and upstream MCP/Serena calls run through **`codemode_runtime`** (`inspect`, `edit_files`, `run_checks`, `git_ops`, `execute`, `search`, `configure`).
+Batch multi-step lookups, edits, checks, Git, and MCP/Serena calls into **one** `codemode_runtime` turn:
+- `inspect` (read-only): `outline`, `readSymbol`, `read`, `readMany`, `grep` (`contextLines`, `filesOnly`), `glob`, `list`, `git.*`, read-only `mcp.serena.*`.
+- `execute` (transactional): full pipeline combining reads + `batchEdit` / `edit` / `multiEdit` / `write` + `check` / `shell` + `git.*` + `mcp.*` (`dryRun`, auto-rollback on error).
 
-## Core Rules
-
-1. **Pick the Semantic Tool + One Batch per Turn**:
-   - `inspect` (read-only): `read`, `readMany`, `outline`, `list`, `glob`, `grep`, `git.*`, and read-only Serena/MCP tools.
-   - `edit_files`: `write`, `edit`, `multiEdit` (supports `dryRun: true` + auto-rollback).
-   - `run_checks`: `shell` tests/builds/linters.
-   - `git_ops`: `git.*` or `shell("git ...")`.
-   - `execute`: mixed multi-phase batches or mutating upstream MCP calls.
-   - Combine independent lookups into **one** `Promise.all([...])` script per turn (never fan out 3–5 parallel calls). Pair multi-step phases with `update_focus`.
-
-2. **Token-First Reading Ladder (Serena + `outline`)**:
-   - Never dump whole files >200 lines into context. Start with `outline(path)` or `mcp.serena.get_symbols_overview`, then fetch only needed symbols via `mcp.serena.find_symbol({ name_path_pattern: "...", include_body: true })` or line slices via `read({ path, startLine, endLine })`.
-   - Filter, slice, and aggregate inside JS before `return`. Pass `title`/`files` only when helpful (optional).
-
-3. **Modes & Worktrees**:
-   - `hybrid` (default): 1 fast-path direct read allowed; mutations and 2+ reads route through CodeMode. `strict`: all wrapped tools route through CodeMode (auto-relaxes for MCP-less read-only subagents).
-   - In `/swarm` worktrees, pass `cwd` (also auto-injected by `PreToolUse`). Keep `enable_mcp_tools: true` on code subagents and never create `.agents/agents/*` (`1x` quota).
-
-4. **Globals**: `read`, `readMany`, `outline`, `write`, `edit`, `multiEdit`, `list`, `glob`, `grep`, `git.{status,diff,log}`, `shell`, `fetch`, `mcp.<server>.<tool>`, `mcpCall`, `search`, `state`.
+Rules:
+1. **One pipeline per turn, never split phases**: combine `locate -> readSymbol -> batchEdit -> check("npm test")` inside a single `execute({ title, files, code })` instead of separate read/edit/test turns, and use `Promise.all([...])` instead of parallel CodeMode calls.
+2. **Symbol-first, zero raw dumps (< 1 KB output)**: never return whole `read()`/`shell()` payloads. Use `outline(path)` (returns `line..endLine` + class methods), `readSymbol(path, "Class.method")`, `grep(q, { contextLines: 2 })`, and `check(cmd)` (returns structured failure diagnostics + tail).
+3. **`hybrid` mode (default)**: permits at most 1 fast single-file read and 1 single-file edit; 2+ reads, 2+ edits, `run_command`, and MCP calls route through `inspect` / `execute`. Reuse `state` across turns to avoid re-reading unchanged files.
+4. **Worktrees & 1x quota**: `cwd`, `title`, and `files` auto-inject via hook when omitted; keep `enable_mcp_tools: true` and never create `.agents/agents/*`.

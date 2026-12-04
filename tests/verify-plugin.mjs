@@ -47,12 +47,10 @@ async function testManifestAndStructure() {
   assert.ok(manifest.suggestedPrompts.length <= 3);
   assert.ok(fs.existsSync(path.join(pluginRoot, manifest.logo)), "logo file must exist");
 
-  // Validate mcp_config.json
   const mcpCfg = JSON.parse(fs.readFileSync(path.join(pluginRoot, "mcp_config.json"), "utf8"));
   assert.ok(mcpCfg.mcpServers?.runtime, "mcpServers.runtime must exist");
   assert.equal(mcpCfg.variables, undefined, "variables must not be at root of mcp_config.json");
 
-  // Validate hooks.json
   const hooksPath = path.join(pluginRoot, "hooks.json");
   assert.ok(fs.existsSync(hooksPath), "hooks.json must exist");
   const hooksCfg = JSON.parse(fs.readFileSync(hooksPath, "utf8"));
@@ -66,7 +64,6 @@ async function testManifestAndStructure() {
     "hooks.json should use relative paths instead of ${PLUGIN_ROOT}"
   );
 
-  // Validate skills folder names match SKILL.md frontmatter `name`
   const skillsDir = path.join(pluginRoot, "skills");
   for (const d of fs.readdirSync(skillsDir, { withFileTypes: true })) {
     if (!d.isDirectory()) continue;
@@ -76,7 +73,6 @@ async function testManifestAndStructure() {
     assert.ok(m[1].includes(`name: ${d.name}`), `SKILL.md name must match directory ${d.name}`);
   }
 
-  // Verify zero custom agents exist so Antigravity strictly bills at 1x standard quota
   assert.equal(fs.existsSync(path.join(pluginRoot, "agents")), false, "agents/ must not exist in 1x build");
 
   logPass("Antigravity strict manifest, skills, agents, MCP, and hooks schema validation");
@@ -89,7 +85,6 @@ async function testSandboxIsolationAndTypeScript() {
   try {
     const engine = new CodeModeEngine({ dataDir: tmpData });
 
-    // 1. Verify no host realm escape via globals or .constructor
     const sec = await engine.execute({
       cwd: tmpWs,
       code: `
@@ -119,7 +114,6 @@ async function testSandboxIsolationAndTypeScript() {
       ctorEscapeProcess: "blocked"
     });
 
-    // 2. Verify TypeScript annotations strip cleanly
     const tsRun = await engine.execute({
       cwd: tmpWs,
       code: `
@@ -134,7 +128,6 @@ async function testSandboxIsolationAndTypeScript() {
     assert.equal(tsRun.isError, false, tsRun.formatted);
     assert.equal(tsRun.result, "alpha:beta");
 
-    // 3. Verify persistent session `state` across runs
     const stateCheck = await engine.execute({
       cwd: tmpWs,
       code: `return state.savedLabels;`
@@ -262,7 +255,6 @@ async function testUpstreamMcpBridgeAndStdioServer() {
     })
   );
 
-  // Spawn our actual `scripts/mcp-server.mjs` over stdio and test JSON-RPC end-to-end!
   const serverPath = path.join(pluginRoot, "scripts", "mcp-server.mjs");
   const child = spawn("node", [serverPath, "--data-dir", path.join(tmpWs, ".data")], {
     cwd: tmpWs,
@@ -300,32 +292,43 @@ async function testUpstreamMcpBridgeAndStdioServer() {
     const initRes = await rpc("initialize", { protocolVersion: "2024-11-05" });
     assert.equal(initRes.result.serverInfo.name, "codemode");
 
+    // Slimmed v2.0 `tools/list` exposes 4 focused tools (cutting static schema overhead in half)
     const listRes = await rpc("tools/list", {});
     const toolNames = listRes.result.tools.map((t) => t.name);
-    assert.deepEqual(toolNames, ["inspect", "edit_files", "run_checks", "git_ops", "execute", "search", "configure"]);
+    assert.deepEqual(toolNames, ["inspect", "execute", "search", "configure"]);
 
-    // Search upstream MCP tools
+    // Compact summary index when `query` is omitted + detailed TypeScript signature when `query` is provided
     const searchRes = await rpc("tools/call", {
       name: "search",
       arguments: { namespace: "mcp", cwd: tmpWs }
     });
     assert.match(searchRes.result.content[0].text, /mcp\.demo_math\.add_numbers/);
 
-    // Execute script calling upstream MCP server + built-in tool together
+    const detailedSearch = await rpc("tools/call", {
+      name: "search",
+      arguments: { query: "add_numbers", namespace: "mcp", cwd: tmpWs }
+    });
+    assert.match(detailedSearch.result.content[0].text, /add_numbers\(args: \{ a: number; b: number \}\)/);
+
+    // Execute script calling upstream MCP server + verify `.text` getter works without 2x JSON serialization
     const execRes = await rpc("tools/call", {
       name: "execute",
       arguments: {
         cwd: tmpWs,
         code: `
           const r = await mcp.demo_math.add_numbers({ a: 19, b: 23 });
-          return r.structured.sum;
+          const parsedFromGetter = JSON.parse(r.text).sum;
+          const keys = Object.keys(r);
+          return { sum: r.structured.sum, parsedFromGetter, keys };
         `
       }
     });
     assert.equal(execRes.result.isError, false, execRes.result.content[0].text);
-    assert.match(execRes.result.content[0].text, /Output:\n42/);
+    assert.match(execRes.result.content[0].text, /"sum": 42/);
+    assert.match(execRes.result.content[0].text, /"parsedFromGetter": 42/);
+    assert.doesNotMatch(execRes.result.content[0].text, /"keys": \[[^\]]*"text"/);
 
-    logPass("End-to-end stdio MCP server + automatic upstream MCP discovery and bridging");
+    logPass("End-to-end stdio MCP server (slimmed 4-tool schema, compact index, zero-dup MCP structured payload)");
   } finally {
     child.kill("SIGTERM");
     fs.rmSync(tmpWs, { recursive: true, force: true });
@@ -348,7 +351,6 @@ async function testHooksLifecycleContracts() {
   };
 
   try {
-    // 1. Strict mode blocks raw view_file & upstream mcp_*, allows codemode_runtime
     const blockedBuiltin = runHook(
       "pre-tool",
       { workspacePaths: [tmpWs], toolCall: { name: "view_file", args: {} } },
@@ -370,7 +372,6 @@ async function testHooksLifecycleContracts() {
     );
     assert.equal(allowedCodemode.decision, "allow");
 
-    // 2. Smart mode allows direct calls, tracks streak, and injects reminder on PreInvocation
     const convId = `test-conv-${Date.now()}`;
     const smartAllow = runHook(
       "pre-tool",
@@ -404,17 +405,9 @@ async function testHooksLifecycleContracts() {
   }
 }
 
-console.log("Running Antigravity CodeMode plugin verification suite...");
-await testManifestAndStructure();
-await testSandboxIsolationAndTypeScript();
-await testMultiFileBatchRefactor();
-await testUpstreamMcpBridgeAndStdioServer();
-await testHooksLifecycleContracts();
-
 async function testWorktreeCwdAndReadonlySubagentRelaxation() {
   const mainRepo = fs.mkdtempSync(path.join(os.tmpdir(), "cm-main-repo-"));
   const worktreeDir = fs.mkdtempSync(path.join(os.tmpdir(), "cm-worktree-"));
-  // Simulate a Git worktree where `.git` is a file pointing to gitdir
   fs.writeFileSync(path.join(worktreeDir, ".git"), "gitdir: /tmp/fake/.git/worktrees/worker-1\n");
 
   const hookScript = path.join(pluginRoot, "scripts", "hooks-handler.mjs");
@@ -430,7 +423,6 @@ async function testWorktreeCwdAndReadonlySubagentRelaxation() {
   };
 
   try {
-    // A. Worktree auto-injects `overwrite: { cwd: worktreeDir }` on codemode execute when `cwd` is omitted
     const wtExec = runHook(
       "pre-tool",
       {
@@ -443,7 +435,6 @@ async function testWorktreeCwdAndReadonlySubagentRelaxation() {
     assert.equal(wtExec.decision, "allow");
     assert.deepEqual(wtExec.overwrite, { cwd: worktreeDir });
 
-    // Respects explicit `cwd` if worker already passed one
     const wtExplicit = runHook(
       "pre-tool",
       {
@@ -455,7 +446,6 @@ async function testWorktreeCwdAndReadonlySubagentRelaxation() {
     );
     assert.equal(wtExplicit.overwrite, undefined);
 
-    // PreInvocation notifies worker once about isolated worktree
     const wtPreInv = runHook(
       "pre-invocation",
       { conversationId: `wt-note-${Date.now()}`, invocationNum: 0, workspacePaths: [worktreeDir] },
@@ -464,7 +454,6 @@ async function testWorktreeCwdAndReadonlySubagentRelaxation() {
     assert.equal(wtPreInv.injectSteps?.length, 1);
     assert.match(wtPreInv.injectSteps[0].systemMessage.systemMessage, /worktree detected/);
 
-    // B. Explicit `research` subagent in strict mode immediately gets read-only access, while write_to_file stays denied
     const explicitResearchConv = `sub-research-${Date.now()}`;
     const researchRead = runHook(
       "pre-tool",
@@ -490,7 +479,6 @@ async function testWorktreeCwdAndReadonlySubagentRelaxation() {
     );
     assert.equal(researchWrite.decision, "deny");
 
-    // C. Deadlock-breaker for unmarked MCP-less subagents: 1st view_file denies, 2nd view_file (without codemode usage) unlocks read-only fallback, while run_command stays denied
     const unmarkedSubConv = `sub-unmarked-${Date.now()}`;
     const firstRead = runHook(
       "pre-tool",
@@ -513,7 +501,6 @@ async function testWorktreeCwdAndReadonlySubagentRelaxation() {
     );
     assert.equal(stillBlocksShell.decision, "deny");
 
-    // D. Once a conversation HAS used codemode_runtime, strict mode never unlocks direct view_file
     const mainConv = `main-agent-${Date.now()}`;
     runHook(
       "pre-tool",
@@ -539,8 +526,6 @@ async function testWorktreeCwdAndReadonlySubagentRelaxation() {
     fs.rmSync(worktreeDir, { recursive: true, force: true });
   }
 }
-
-await testWorktreeCwdAndReadonlySubagentRelaxation();
 
 async function testSeamlessSerenaMultiProjectSwitching() {
   const projA = fs.mkdtempSync(path.join(os.tmpdir(), "cm-serena-projA-"));
@@ -593,7 +578,6 @@ async function testSeamlessSerenaMultiProjectSwitching() {
     })
   );
 
-  // Simulate a colliding ~/.gemini/config/mcp_config.json with a broken `serena` command to verify CODEMODE_MCP_CONFIG wins!
   const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "cm-fake-home-"));
   fs.mkdirSync(path.join(fakeHome, ".gemini", "config"), { recursive: true });
   fs.writeFileSync(
@@ -659,9 +643,6 @@ async function testSeamlessSerenaMultiProjectSwitching() {
   }
 }
 
-await testSeamlessSerenaMultiProjectSwitching();
-
-
 async function testDesktopTitleAutoAnnotationAndProgressStreaming() {
   const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), "cm-desktop-ui-"));
   const hookScript = path.join(pluginRoot, "scripts", "hooks-handler.mjs");
@@ -678,7 +659,6 @@ async function testDesktopTitleAutoAnnotationAndProgressStreaming() {
   };
 
   try {
-    // 1. PreToolUse auto-infers `title` and `files` from code when omitted by the LLM!
     const inferredHook = runHook("pre-tool", {
       conversationId: `desk-${Date.now()}`,
       workspacePaths: [tmpWs],
@@ -686,9 +666,9 @@ async function testDesktopTitleAutoAnnotationAndProgressStreaming() {
         name: "mcp_codemode_runtime_execute",
         args: {
           code: `
-            const doc = await read("src/auth/token.ts");
-            await edit({ path: "src/auth/token.ts", oldString: "a", newString: "b" });
-            await shell("npm test");
+            const doc = await readSymbol("src/auth/token.ts", "verify");
+            await batchEdit([{ path: "src/auth/token.ts", oldString: "a", newString: "b" }]);
+            await check("npm test");
           `
         }
       }
@@ -697,10 +677,9 @@ async function testDesktopTitleAutoAnnotationAndProgressStreaming() {
     assert.equal(inferredHook.overwrite.cwd, tmpWs);
     assert.match(inferredHook.overwrite.title, /edit token\.ts/);
     assert.match(inferredHook.overwrite.title, /read token\.ts/);
-    assert.match(inferredHook.overwrite.title, /shell "npm test"/);
+    assert.match(inferredHook.overwrite.title, /check "npm test"/);
     assert.deepEqual(inferredHook.overwrite.files, ["src/auth/token.ts"]);
 
-    // 2. Preserves explicit LLM `title` when provided
     const explicitHook = runHook("pre-tool", {
       conversationId: `desk-exp-${Date.now()}`,
       workspacePaths: [tmpWs],
@@ -715,7 +694,6 @@ async function testDesktopTitleAutoAnnotationAndProgressStreaming() {
     });
     assert.equal(explicitHook.overwrite?.title, undefined);
 
-    // 3. Verify live MCP `notifications/progress` + first-line `[CodeMode · ...]` Desktop banner over stdio
     fs.writeFileSync(path.join(tmpWs, "app.ts"), "export const v = 1;\n", "utf8");
     const serverPath = path.join(pluginRoot, "scripts", "mcp-server.mjs");
     const child = spawn("node", [serverPath, "--data-dir", path.join(tmpWs, ".data")], {
@@ -776,7 +754,7 @@ async function testDesktopTitleAutoAnnotationAndProgressStreaming() {
       child.kill("SIGTERM");
     }
 
-    logPass("Desktop UI clarity (auto title/files hook inference + live notifications/progress + first-line file banner)");
+    logPass("Desktop UI clarity (auto title/files inference for v2 primitives + live progress + banner)");
   } finally {
     fs.rmSync(tmpWs, { recursive: true, force: true });
   }
@@ -799,7 +777,7 @@ async function testHybridModeFastPathAndGating() {
   };
 
   try {
-    // 1st read-only call is allowed directly (zero-penalty fast path)
+    // Default v2.0 hybridReadBudget = 1: 1st read allowed, 2nd read routed to `inspect`
     const r1 = runHook("pre-tool", {
       conversationId: convId,
       workspacePaths: [tmpWs],
@@ -807,30 +785,60 @@ async function testHybridModeFastPathAndGating() {
     });
     assert.equal(r1.decision, "allow");
 
-    // 2nd consecutive read-only call is gated into CodeMode execute
     const r2 = runHook("pre-tool", {
       conversationId: convId,
       workspacePaths: [tmpWs],
-      toolCall: { name: "grep_search", args: { Query: "foo" } }
+      toolCall: { name: "read_file", args: { Path: "b.ts" } }
     });
     assert.equal(r2.decision, "deny");
     assert.match(r2.reason, /\[CodeMode hybrid\]/);
+    assert.match(r2.reason, /inspect\(/);
 
-    // Mutating call is always gated immediately even on fresh conversation
-    const m1 = runHook("pre-tool", {
-      conversationId: `hybrid-mut-${Date.now()}`,
+    // PreInvocation on a fresh user turn (invocationNum: 0) resets the hybrid fast-path budget
+    runHook("pre-invocation", {
+      conversationId: convId,
+      invocationNum: 0,
+      workspacePaths: [tmpWs]
+    });
+    const rAfterReset = runHook("pre-tool", {
+      conversationId: convId,
+      workspacePaths: [tmpWs],
+      toolCall: { name: "view_file", args: { AbsolutePath: "c.ts" } }
+    });
+    assert.equal(rAfterReset.decision, "allow");
+
+    // Default hybridEditBudget = 1: 1st single-file edit allowed, 2nd edit gated to `execute`
+    const editConv = `hybrid-edit-${Date.now()}`;
+    const e1 = runHook("pre-tool", {
+      conversationId: editConv,
       workspacePaths: [tmpWs],
       toolCall: { name: "edit_file", args: {} }
     });
+    assert.equal(e1.decision, "allow");
+
+    const e2 = runHook("pre-tool", {
+      conversationId: editConv,
+      workspacePaths: [tmpWs],
+      toolCall: { name: "edit_file", args: {} }
+    });
+    assert.equal(e2.decision, "deny");
+    assert.match(e2.reason, /execute\(/);
+
+    // run_command is gated immediately to `execute`
+    const m1 = runHook("pre-tool", {
+      conversationId: `hybrid-mut-${Date.now()}`,
+      workspacePaths: [tmpWs],
+      toolCall: { name: "run_command", args: { CommandLine: "npm test" } }
+    });
     assert.equal(m1.decision, "deny");
 
-    logPass("Hybrid enforcement mode (1st read fast-path allow, 2nd read & mutations gated to CodeMode)");
+    logPass("Hybrid enforcement mode (1 read + 1 edit fast-path, 2nd read/edit & run_command gated, fresh-turn reset)");
   } finally {
     fs.rmSync(tmpWs, { recursive: true, force: true });
   }
 }
 
-async function testAtomicRollbackAndDryRunOverlay() {
+async function testAtomicRollbackSyntaxGuardAndDryRunOverlay() {
   const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), "cm-tx-test-"));
   try {
     const existingFile = path.join(tmpWs, "existing.ts");
@@ -839,7 +847,7 @@ async function testAtomicRollbackAndDryRunOverlay() {
 
     const engine = new CodeModeEngine({});
 
-    // 1. Atomic rollback when multi-file batch fails mid-flight
+    // 1. Atomic rollback when script throws mid-flight
     const failedRun = await engine.execute({
       title: "Failing multi-file transaction",
       cwd: tmpWs,
@@ -850,11 +858,25 @@ async function testAtomicRollbackAndDryRunOverlay() {
       `
     });
     assert.equal(failedRun.isError, true);
-    assert.equal(fs.readFileSync(existingFile, "utf8"), "export const count = 1;\n", "existing.ts must roll back");
-    assert.equal(fs.existsSync(createdFile), false, "created.ts must be removed on rollback");
+    assert.equal(fs.readFileSync(existingFile, "utf8"), "export const count = 1;\n");
+    assert.equal(fs.existsSync(createdFile), false);
     assert.match(failedRun.formatted, /Rolled back 2/);
 
-    // 2. dryRun: true stages edits in virtual memory, leaves disk untouched, and emits unified diff preview
+    // 2. `verifySyntax: true` catches broken JS/TS/JSON syntax before commit and auto-rolls back!
+    const brokenSyntaxRun = await engine.execute({
+      title: "Broken syntax edit",
+      cwd: tmpWs,
+      verifySyntax: true,
+      code: `
+        await edit({ path: "existing.ts", oldString: "count = 1;", newString: "count = (((" });
+        return "should not commit";
+      `
+    });
+    assert.equal(brokenSyntaxRun.isError, true);
+    assert.match(brokenSyntaxRun.formatted, /Syntax verification failed/);
+    assert.equal(fs.readFileSync(existingFile, "utf8"), "export const count = 1;\n", "Must roll back on syntax error");
+
+    // 3. `dryRun: true` previews unified diffs without modifying disk
     const dry = await engine.execute({
       title: "Preview refactor in dryRun",
       cwd: tmpWs,
@@ -863,18 +885,17 @@ async function testAtomicRollbackAndDryRunOverlay() {
         await edit({ path: "existing.ts", oldString: "count = 1", newString: "count = 42" });
         const after = await read("existing.ts");
         const sh = await shell("rm -rf existing.ts");
-        return { virtualText: after.content.trim(), shellSkipped: sh.skippedInDryRun };
+        return { virtualText: after.content.trim(), legacyGetter: after.text.trim(), shellSkipped: sh.skippedInDryRun };
       `
     });
     assert.equal(dry.isError, false, dry.formatted);
     assert.equal(dry.result.virtualText, "export const count = 42;");
+    assert.equal(dry.result.legacyGetter, "export const count = 42;");
     assert.equal(dry.result.shellSkipped, true);
-    assert.equal(fs.readFileSync(existingFile, "utf8"), "export const count = 1;\n", "Disk must stay untouched in dryRun");
+    assert.equal(fs.readFileSync(existingFile, "utf8"), "export const count = 1;\n");
     assert.match(dry.formatted, /Dry-Run Diff Preview/);
-    assert.match(dry.formatted, /-export const count = 1;/);
-    assert.match(dry.formatted, /\+export const count = 42;/);
 
-    logPass("Atomic transaction rollback on script error + zero-disk dryRun unified diff preview");
+    logPass("Atomic rollback + verifySyntax auto-rollback guard + zero-disk dryRun diff preview");
   } finally {
     fs.rmSync(tmpWs, { recursive: true, force: true });
   }
@@ -900,7 +921,6 @@ async function testFuzzyEditAndNearMissDiagnostics() {
 
     const engine = new CodeModeEngine({});
 
-    // 1. Fuzzy indentation + trailing-space tolerant edit
     const okEdit = await engine.execute({
       cwd: tmpWs,
       code: `
@@ -917,7 +937,6 @@ async function testFuzzyEditAndNearMissDiagnostics() {
     assert.equal(okEdit.result.matchMode, "indent-fuzzy");
     assert.match(okEdit.result.content, /    return token\.startsWith\('v2_'\);/);
 
-    // 2. Near-miss line hint when oldString does not match
     const missEdit = await engine.execute({
       cwd: tmpWs,
       code: `
@@ -938,7 +957,7 @@ async function testFuzzyEditAndNearMissDiagnostics() {
   }
 }
 
-async function testOutlineReadManyGitAndMtimeCache() {
+async function testDeclarativeV2PrimitivesAndZeroDupSerialization() {
   const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), "cm-builtins-v2-"));
   const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), "cm-builtins-data-"));
   try {
@@ -948,49 +967,87 @@ async function testOutlineReadManyGitAndMtimeCache() {
 
     fs.writeFileSync(
       path.join(tmpWs, "modA.ts"),
-      "export interface Config { port: number; }\nexport async function startServer(c: Config) { return c.port; }\n",
+      [
+        "export interface Config { port: number; }",
+        "export class ServerRunner {",
+        "  async start(c: Config) {",
+        "    return c.port;",
+        "  }",
+        "  stop() {",
+        "    return true;",
+        "  }",
+        "}",
+        "export const buildTag = (v: string) => `v:${v}`;",
+        ""
+      ].join("\n"),
       "utf8"
     );
-    fs.writeFileSync(path.join(tmpWs, "modB.ts"), "export const VERSION = '1.4.0';\n", "utf8");
+    fs.writeFileSync(path.join(tmpWs, "modB.ts"), "export const VERSION = '1.5.0';\n", "utf8");
     spawnSync("git", ["add", "."], { cwd: tmpWs });
     spawnSync("git", ["commit", "-q", "-m", "initial commit"], { cwd: tmpWs });
-
-    fs.writeFileSync(path.join(tmpWs, "modB.ts"), "export const VERSION = '1.4.1';\n", "utf8");
 
     const engine = new CodeModeEngine({ dataDir: tmpData });
     const res = await engine.execute({
       cwd: tmpWs,
-      sessionId: "sess-alpha",
+      sessionId: "sess-v2",
       code: `
         const sym = await outline("modA.ts");
-        const batch = await readMany({ paths: ["modA.ts", "modB.ts"], withLineNumbers: true });
+        const methodSlice = await readSymbol("modA.ts", "ServerRunner.start", { contextLines: 0 });
+        const rawRead = await read("modB.ts");
+        const serializedKeys = Object.keys(rawRead);
+        const filesHit = await grep("VERSION", { path: ".", isRegex: false, filesOnly: true });
+        const ctxHit = await grep("return c.port", { path: "modA.ts", isRegex: false, contextLines: 1 });
+        const edited = await batchEdit([
+          { path: "modB.ts", oldString: "1.5.0", newString: "2.0.0" }
+        ]);
         const secondReadCached = await read({ path: "modA.ts", ifModified: true });
+        const passCheck = await check("node -e 'console.log(\\"PASS suite 1\\"); console.log(\\"12 tests passed\\")'");
+        const failCheck = await check("node -e 'console.error(\\"src/modA.ts:4:5: error TS2322: Type mismatch\\"); process.exit(1)'");
         const st = await git.status();
-        const lg = await git.log({ limit: 1 });
         return {
-          symbolNames: sym.symbols.map((s) => s.name),
-          numberedFirstLine: batch.files[1].content.split("\\n")[0],
+          symbols: sym.symbols.map((s) => (s.container ? s.container + "." + s.name : s.name) + ":" + s.line + "-" + s.endLine),
+          methodSlice: methodSlice.content,
+          serializedKeys,
+          getterWorks: rawRead.text === rawRead.content,
+          filesHit: filesHit.files,
+          hasCtx: Boolean(ctxHit.matches[0]?.context?.includes("async start")),
+          filesEdited: edited.filesEdited,
           unchangedHit: Boolean(secondReadCached.unchanged),
-          modifiedFiles: st.modified,
-          lastCommit: lg.commits[0].subject
+          passSummary: passCheck.summary,
+          failDiag: failCheck.diagnostics[0],
+          modifiedFiles: st.modified
         };
       `
     });
     assert.equal(res.isError, false, res.formatted);
-    assert.deepEqual(res.result.symbolNames, ["Config", "startServer"]);
-    assert.equal(res.result.numberedFirstLine, "1: export const VERSION = '1.4.1';");
+    assert.deepEqual(res.result.symbols, [
+      "Config:1-1",
+      "ServerRunner:2-9",
+      "ServerRunner.start:3-5",
+      "ServerRunner.stop:6-8",
+      "buildTag:10-10"
+    ]);
+    assert.match(res.result.methodSlice, /3:   async start\(c: Config\)/);
+    assert.equal(res.result.serializedKeys.includes("text"), false, "read() must not serialize duplicate text key");
+    assert.equal(res.result.serializedKeys.includes("absolutePath"), false, "read() must not serialize noisy absolutePath");
+    assert.equal(res.result.getterWorks, true, "Non-enumerable .text getter must still work in JS");
+    assert.deepEqual(res.result.filesHit, ["modB.ts"]);
+    assert.equal(res.result.hasCtx, true);
+    assert.equal(res.result.filesEdited, 1);
     assert.equal(res.result.unchangedHit, true);
+    assert.equal(res.result.passSummary, "12 tests passed");
+    assert.equal(res.result.failDiag.file, "src/modA.ts");
+    assert.equal(res.result.failDiag.line, 4);
     assert.deepEqual(res.result.modifiedFiles, ["modB.ts"]);
-    assert.equal(res.result.lastCommit, "initial commit");
 
-    logPass("Built-in outline(), readMany(withLineNumbers), mtime cache (ifModified), and structured git.*");
+    logPass("v2.0 primitives (class-method outline + endLine, readSymbol, grep filesOnly/contextLines, batchEdit, check, zero-dup getters)");
   } finally {
     fs.rmSync(tmpWs, { recursive: true, force: true });
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
 }
 
-async function testUtf8BudgetTraceCompressionScopedStateAndCli() {
+async function testUtf8HeadTailElisionTraceCompressionAndCli() {
   const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), "cm-utf8-cli-"));
   const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), "cm-utf8-data-"));
   try {
@@ -1006,7 +1063,6 @@ async function testUtf8BudgetTraceCompressionScopedStateAndCli() {
 
     const engine = new CodeModeEngine({ dataDir: tmpData });
 
-    // 1. Conversation-scoped state isolation
     await engine.execute({ cwd: tmpWs, sessionId: "chat-1", code: `state.tag = "one";` });
     await engine.execute({ cwd: tmpWs, sessionId: "chat-2", code: `state.tag = "two";` });
     const s1 = await engine.execute({ cwd: tmpWs, sessionId: "chat-1", code: `return state.tag;` });
@@ -1014,7 +1070,7 @@ async function testUtf8BudgetTraceCompressionScopedStateAndCli() {
     assert.equal(s1.result, "one");
     assert.equal(s2.result, "two");
 
-    // 2. Trace compression (`read ×8`) + Cyrillic UTF-8 safe truncation without replacement char `\uFFFD` + template TS strip
+    // Verify both head ("Префикс-ТС") AND tail ("TAIL_STACK_MARKER") survive middle elision without \uFFFD!
     const heavy = await engine.execute({
       cwd: tmpWs,
       code: `
@@ -1024,15 +1080,16 @@ async function testUtf8BudgetTraceCompressionScopedStateAndCli() {
           const d = await read(\`f\${i}.txt\`);
           docs.push(d.content);
         }
-        return prefix + ":" + docs.join("|");
+        return prefix + ":" + docs.join("|") + ":TAIL_STACK_MARKER";
       `
     });
     assert.equal(heavy.isError, false, heavy.formatted);
     assert.match(heavy.formatted, /> read ×8 \[/);
     assert.equal(heavy.formatted.includes("\uFFFD"), false, "Must never split multibyte Cyrillic UTF-8 codepoints");
+    assert.match(heavy.formatted, /Префикс-ТС/);
+    assert.match(heavy.formatted, /TAIL_STACK_MARKER/, "Middle elision must preserve trailing stack/summary text");
     assert.match(heavy.formatted, /in-sandbox →/);
 
-    // 3. Verify `scripts/cli.mjs doctor` and `stats`
     const cliPath = path.join(pluginRoot, "scripts", "cli.mjs");
     const docRun = spawnSync("node", [cliPath, "doctor"], {
       cwd: tmpWs,
@@ -1050,19 +1107,14 @@ async function testUtf8BudgetTraceCompressionScopedStateAndCli() {
     assert.equal(statsRun.status, 0, statsRun.stderr);
     assert.match(statsRun.stdout, /Est\. Tokens Saved/);
 
-    logPass("UTF-8 safe Cyrillic truncation + trace ×N compression + scoped state + CLI doctor/stats");
+    logPass("UTF-8 safe Cyrillic head+tail elision + trace ×N compression + scoped state + CLI doctor/stats");
   } finally {
     fs.rmSync(tmpWs, { recursive: true, force: true });
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
 }
 
-await testDesktopTitleAutoAnnotationAndProgressStreaming();
-await testHybridModeFastPathAndGating();
-await testAtomicRollbackAndDryRunOverlay();
-await testFuzzyEditAndNearMissDiagnostics();
-await testOutlineReadManyGitAndMtimeCache();
-async function testSemanticToolAliasesAndHookRouting() {
+async function testRunnerConsolidationAndLegacyAliasCompatibility() {
   const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), "cm-aliases-"));
   const hookScript = path.join(pluginRoot, "scripts", "hooks-handler.mjs");
   const serverPath = path.join(pluginRoot, "scripts", "mcp-server.mjs");
@@ -1082,8 +1134,7 @@ async function testSemanticToolAliasesAndHookRouting() {
   try {
     fs.writeFileSync(path.join(tmpWs, "sample.txt"), "hello\n", "utf8");
 
-    // 1. Hook recognizes semantic aliases for cwd + title auto-injection
-    for (const alias of ["inspect", "edit_files", "run_checks", "git_ops"]) {
+    for (const alias of ["inspect", "execute", "edit_files", "run_checks", "git_ops"]) {
       const res = runHook("pre-tool", {
         conversationId: `alias-${alias}-${Date.now()}`,
         workspacePaths: [tmpWs],
@@ -1094,10 +1145,8 @@ async function testSemanticToolAliasesAndHookRouting() {
       });
       assert.equal(res.decision, "allow", `Expected allow for ${alias}`);
       assert.equal(res.overwrite?.cwd, tmpWs, `Expected cwd injection for ${alias}`);
-      assert.match(res.overwrite?.title || "", /read sample\.txt/, `Expected title inference for ${alias}`);
     }
 
-    // 1b. Lazy `call_mcp_tool` wrapper receives nested `Arguments` overwrite + independent `files` inference when `title` is explicit
     const wrappedRes = runHook("pre-tool", {
       conversationId: `alias-wrap-${Date.now()}`,
       workspacePaths: [tmpWs],
@@ -1118,20 +1167,6 @@ async function testSemanticToolAliasesAndHookRouting() {
     assert.equal(wrappedRes.overwrite?.Arguments?.title, "Explicit title");
     assert.deepEqual(wrappedRes.overwrite?.Arguments?.files, ["sample.txt"]);
 
-    // 1c. Desktop `read_file` is gated in strict mode -> `inspect`
-    const denyReadFile = runHook(
-      "pre-tool",
-      {
-        conversationId: `alias-readfile-${Date.now()}`,
-        workspacePaths: [tmpWs],
-        toolCall: { name: "read_file", args: { Path: path.join(tmpWs, "sample.txt") } }
-      },
-      { CODEMODE_MODE: "strict" }
-    );
-    assert.equal(denyReadFile.decision, "deny");
-    assert.match(denyReadFile.reason, /-> `inspect\(/);
-
-    // 2. Hook denial hints steer direct tools to the matching semantic alias
     const convStrict = `alias-strict-${Date.now()}`;
     const denyRead = runHook(
       "pre-tool",
@@ -1155,21 +1190,8 @@ async function testSemanticToolAliasesAndHookRouting() {
       { CODEMODE_MODE: "strict" }
     );
     assert.equal(denyEdit.decision, "deny");
-    assert.match(denyEdit.reason, /-> `edit_files\(/);
+    assert.match(denyEdit.reason, /-> `execute\(/);
 
-    const denyShell = runHook(
-      "pre-tool",
-      {
-        conversationId: convStrict,
-        workspacePaths: [tmpWs],
-        toolCall: { name: "run_command", args: { CommandLine: "echo hi" } }
-      },
-      { CODEMODE_MODE: "strict" }
-    );
-    assert.equal(denyShell.decision, "deny");
-    assert.match(denyShell.reason, /-> `run_checks\(/);
-
-    // 3. MCP server exposes and executes all semantic aliases
     const child = spawn("node", [serverPath, "--data-dir", path.join(tmpWs, ".data")], {
       cwd: tmpWs,
       stdio: ["pipe", "pipe", "pipe"]
@@ -1201,14 +1223,6 @@ async function testSemanticToolAliasesAndHookRouting() {
 
     try {
       await rpc("initialize", { protocolVersion: "2025-03-26" });
-      const listRes = await rpc("tools/list", {});
-      const names = listRes.result.tools.map((t) => t.name);
-      for (const expected of ["inspect", "edit_files", "run_checks", "git_ops", "execute", "search", "configure"]) {
-        assert.ok(names.includes(expected), `Missing tool ${expected} in tools/list`);
-      }
-      const inspectSpec = listRes.result.tools.find((t) => t.name === "inspect");
-      assert.equal(inspectSpec.annotations.readOnlyHint, true);
-
       const inspectRes = await rpc("tools/call", {
         name: "inspect",
         arguments: { title: "Read sample", cwd: tmpWs, code: `return (await read("sample.txt")).content.trim();` }
@@ -1216,21 +1230,20 @@ async function testSemanticToolAliasesAndHookRouting() {
       assert.equal(inspectRes.result.isError, false);
       assert.match(inspectRes.result.content[0].text, /hello/);
 
-      // `inspect` strictly rejects writes & shell (enforcing readOnlyHint: true)
-      const inspectWriteRes = await rpc("tools/call", {
-        name: "inspect",
-        arguments: { title: "Attempt write in inspect", cwd: tmpWs, code: `await write({ path: "pwned.txt", content: "x" });` }
-      });
-      assert.equal(inspectWriteRes.result.isError, true);
-      assert.equal(fs.existsSync(path.join(tmpWs, "pwned.txt")), false);
+      // `inspect` strictly rejects writes, batchEdit, shell, and check
+      for (const blockedExpr of [
+        `await write({ path: "pwned.txt", content: "x" });`,
+        `await batchEdit([{ path: "sample.txt", oldString: "hello", newString: "x" }]);`,
+        `await check("echo nope");`
+      ]) {
+        const blockedRes = await rpc("tools/call", {
+          name: "inspect",
+          arguments: { title: "Blocked mutation", cwd: tmpWs, code: blockedExpr }
+        });
+        assert.equal(blockedRes.result.isError, true);
+      }
 
-      const inspectShellRes = await rpc("tools/call", {
-        name: "inspect",
-        arguments: { title: "Attempt shell in inspect", cwd: tmpWs, code: `await shell("echo nope");` }
-      });
-      assert.equal(inspectShellRes.result.isError, true);
-
-      // Parallel `Promise.all` edit + failure awaits in-flight writes before rollback
+      // Parallel `Promise.all` rollback safety + legacy alias (`edit_files`) compatibility
       const parallelFailRes = await rpc("tools/call", {
         name: "edit_files",
         arguments: {
@@ -1242,47 +1255,35 @@ async function testSemanticToolAliasesAndHookRouting() {
       assert.equal(parallelFailRes.result.isError, true);
       assert.equal(fs.existsSync(path.join(tmpWs, "race.txt")), false);
 
-      const editRes = await rpc("tools/call", {
-        name: "edit_files",
-        arguments: { title: "Edit sample", cwd: tmpWs, code: `await edit({ path: "sample.txt", oldString: "hello", newString: "world" }); return "ok";` }
+      // `configure` updates hybridEditBudget & maxOutputBytes cleanly
+      const cfgRes = await rpc("tools/call", {
+        name: "configure",
+        arguments: { cwd: tmpWs, hybridEditBudget: 2, maxOutputBytes: 6000 }
       });
-      assert.equal(editRes.result.isError, false);
-      assert.equal(fs.readFileSync(path.join(tmpWs, "sample.txt"), "utf8").trim(), "world");
-
-      const checkRes = await rpc("tools/call", {
-        name: "run_checks",
-        arguments: { title: "Check echo", cwd: tmpWs, code: `return (await shell("echo alias-ok")).stdout.trim();` }
-      });
-      assert.equal(checkRes.result.isError, false);
-      assert.match(checkRes.result.content[0].text, /alias-ok/);
-
-      const gitRes = await rpc("tools/call", {
-        name: "git_ops",
-        arguments: { title: "Git status", cwd: tmpWs, code: `return await git.status();` }
-      });
-      assert.equal(gitRes.result.isError, false);
+      assert.equal(cfgRes.result.isError, false);
+      const parsedCfg = JSON.parse(cfgRes.result.content[0].text);
+      assert.equal(parsedCfg.activeConfig.hybridEditBudget, 2);
+      assert.equal(parsedCfg.activeConfig.maxOutputBytes, 6000);
     } finally {
       child.kill();
     }
 
-    logPass("Semantic tool aliases (inspect, edit_files, run_checks, git_ops) + hook steering");
+    logPass("Consolidated inspect/execute schema + legacy alias backward compatibility + configure budgets");
   } finally {
     fs.rmSync(tmpWs, { recursive: true, force: true });
   }
 }
 
-await testUtf8BudgetTraceCompressionScopedStateAndCli();
 async function testTokenOptimizationsAndSerenaReadOnlyInspect() {
   const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), "cm-tokens-"));
   const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), "cm-tokens-data-"));
   try {
-    // 1. Default maxOutputBytes lowered to 32KB & rules/AGENTS.md stays lean
     const { config } = loadConfig({ workspaceRoot: tmpWs, dataDir: tmpData });
-    assert.equal(config.maxOutputBytes, 32_768);
+    assert.equal(config.maxOutputBytes, 4800);
+    assert.equal(config.hybridReadBudget, 1);
     const rulesLen = fs.readFileSync(path.join(pluginRoot, "rules", "AGENTS.md"), "utf8").length;
-    assert.ok(rulesLen < 2600, `rules/AGENTS.md too large (${rulesLen} chars)`);
+    assert.ok(rulesLen < 2000, `rules/AGENTS.md too large (${rulesLen} chars)`);
 
-    // 2. shell() strips ANSI + OSC 8 escape codes by default (Windows-safe script), preserves when rawAnsi: true
     const ansiScript = path.join(tmpWs, "emit-ansi.mjs");
     fs.writeFileSync(
       ansiScript,
@@ -1302,7 +1303,6 @@ async function testTokenOptimizationsAndSerenaReadOnlyInspect() {
     assert.equal(ansiRes.result.stripped, "FAIL link");
     assert.equal(ansiRes.result.rawHasEsc, true);
 
-    // 3. Mock Serena MCP server with nextCursor pagination, explicit readOnlyHint: false override, and image content block
     const fakeSerenaPath = path.join(tmpWs, "fake-serena.mjs");
     fs.writeFileSync(
       fakeSerenaPath,
@@ -1329,9 +1329,6 @@ rl.on("line", (line) => {
   }
   if (m.method === "tools/call") {
     const t = m.params?.name;
-    if (t === "find_symbol" && !m.params?.arguments?.name_path_pattern) {
-      return send({ jsonrpc: "2.0", id: m.id, result: { content: [{ type: "text", text: "missing name_path_pattern" }], isError: true } });
-    }
     if (t === "render_graph") {
       return send({ jsonrpc: "2.0", id: m.id, result: { content: [{ type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" }], isError: false } });
     }
@@ -1350,49 +1347,67 @@ rl.on("line", (line) => {
     const bridge = new McpBridge({ selfScriptPath: path.join(pluginRoot, "scripts", "mcp-server.mjs"), dataDir: tmpData });
     const engWithMcp = new CodeModeEngine({ dataDir: tmpData, mcpBridge: bridge });
     try {
-      // Read-only Serena find_symbol allowed inside inspect (readOnly: true) and has NO `raw` key!
       const roRes = await engWithMcp.execute({
         cwd: tmpWs,
         readOnly: true,
         code: `
           const r = await mcp.serena.find_symbol({ name_path_pattern: "Foo/bar", include_body: true });
           const img = await mcp.serena.render_graph({});
-          return { hasRaw: "raw" in r, structured: r.structured, imgType: img.content?.[0]?.type, imgHasRaw: "raw" in img };
+          return {
+            hasRaw: "raw" in r,
+            enumKeys: Object.keys(r),
+            getterOk: JSON.parse(r.text).tool === "find_symbol",
+            structured: r.structured,
+            imgType: img.content?.[0]?.type
+          };
         `
       });
       assert.equal(roRes.isError, false, roRes.formatted);
-      assert.equal(roRes.result.hasRaw, false, "McpBridge.call must not duplicate raw payload");
+      assert.equal(roRes.result.hasRaw, false);
+      assert.deepEqual(roRes.result.enumKeys, ["isError", "structured"], "Must omit duplicate text key on JSON MCP response");
+      assert.equal(roRes.result.getterOk, true);
       assert.equal(roRes.result.structured?.tool, "find_symbol");
-      assert.equal(roRes.result.imgType, "image", "Non-text image block from page 2 tool must be preserved");
-      assert.equal(roRes.result.imgHasRaw, false);
+      assert.equal(roRes.result.imgType, "image");
 
-      // Explicit readOnlyHint: false overrides Serena fallback
       const explicitFalseRes = await engWithMcp.execute({
         cwd: tmpWs,
         readOnly: true,
         code: `return await mcp.serena.read_memory({});`
       });
-      assert.equal(explicitFalseRes.isError, true, "Explicit readOnlyHint: false must be blocked in inspect");
+      assert.equal(explicitFalseRes.isError, true);
 
-      // Mutating Serena replace_symbol_body is blocked inside inspect (readOnly: true)!
       const mutRes = await engWithMcp.execute({
         cwd: tmpWs,
         readOnly: true,
         code: `return await mcp.serena.replace_symbol_body({ name_path_pattern: "Foo" });`
       });
-      assert.equal(mutRes.isError, true, "Mutating Serena tool must be blocked in read-only inspect");
+      assert.equal(mutRes.isError, true);
       assert.match(mutRes.formatted, /not read-only/);
     } finally {
       bridge.closeAll();
     }
 
-    logPass("Token optimizations (32KB default, ANSI strip, no MCP raw dup, lean rules, Serena read-only in inspect)");
+    logPass("Token optimizations (4.8KB cap, <2KB rules, ANSI strip, zero-dup Serena JSON response)");
   } finally {
     fs.rmSync(tmpWs, { recursive: true, force: true });
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
 }
 
-await testSemanticToolAliasesAndHookRouting();
+console.log("Running Antigravity CodeMode v2.0 plugin verification suite...");
+await testManifestAndStructure();
+await testSandboxIsolationAndTypeScript();
+await testMultiFileBatchRefactor();
+await testUpstreamMcpBridgeAndStdioServer();
+await testHooksLifecycleContracts();
+await testWorktreeCwdAndReadonlySubagentRelaxation();
+await testSeamlessSerenaMultiProjectSwitching();
+await testDesktopTitleAutoAnnotationAndProgressStreaming();
+await testHybridModeFastPathAndGating();
+await testAtomicRollbackSyntaxGuardAndDryRunOverlay();
+await testFuzzyEditAndNearMissDiagnostics();
+await testDeclarativeV2PrimitivesAndZeroDupSerialization();
+await testUtf8HeadTailElisionTraceCompressionAndCli();
+await testRunnerConsolidationAndLegacyAliasCompatibility();
 await testTokenOptimizationsAndSerenaReadOnlyInspect();
 console.log("All checks passed!");

@@ -63,10 +63,12 @@ function isCodemodeCwdAwareTool(toolName) {
   return CODEMODE_CWD_TOOLS.has(stripCodemodePrefix(toolName));
 }
 
+/**
+ * Steers read-only lookups to `inspect` and all mutating/shell/MCP pipelines to a single `execute`
+ * call so models combine `edit + check + git` into 1 atomic turn instead of splitting phases.
+ */
 function suggestSemanticTool(toolName) {
   if (READ_ONLY_BUILTIN_TOOLS.has(toolName)) return "inspect";
-  if (toolName === "run_command") return "run_checks";
-  if (MUTATING_BUILTIN_TOOLS.has(toolName)) return "edit_files";
   return "execute";
 }
 
@@ -101,9 +103,9 @@ function expandHome(fp) {
 }
 
 /**
- * Statically extracts target file paths and operations from a CodeMode JS snippet
+ * Statically extracts target file paths and operations from a CodeMode JS/TS snippet
  * in < 1ms so Antigravity Desktop UI displays clear file/action info even when the LLM
- * forgets to pass `title` or `files` explicitly!
+ * omits `title` or `files`.
  */
 export function inferDesktopSummaryFromCode(code) {
   if (typeof code !== "string" || !code.trim()) {
@@ -121,7 +123,7 @@ export function inferDesktopSummaryFromCode(code) {
     }
   };
 
-  // Detect file edits / writes
+  // Detect file writes
   const writeMatches = [
     ...code.matchAll(/\b(?:write|write_to_file|write_file)\s*\(\s*(?:\{[^}]*?\b(?:path|TargetFile|file_path)\s*:\s*["'`]([^"'`]+)["'`]|["'`]([^"'`]+)["'`])/g)
   ];
@@ -131,21 +133,22 @@ export function inferDesktopSummaryFromCode(code) {
     actions.push(`write ${fList.slice(0, 2).map((p) => path.basename(p)).join(", ") || "files"}`);
   }
 
+  // Detect single/multi/batch edits
   const editMatches = [
-    ...code.matchAll(/\b(?:edit|multiEdit|replace_file_content|multi_replace_file_content|edit_file)\s*\(\s*\{[^}]*?\b(?:path|TargetFile|file_path)\s*:\s*["'`]([^"'`]+)["'`]/g)
+    ...code.matchAll(/\b(?:edit|multiEdit|batchEdit|replace_file_content|multi_replace_file_content|edit_file)\s*\([\s\S]{0,160}?\b(?:path|TargetFile|file_path)\s*:\s*["'`]([^"'`]+)["'`]/g)
   ];
   if (editMatches.length > 0) {
-    const fList = editMatches.map((m) => m[1]).filter(Boolean);
+    const fList = [...new Set(editMatches.map((m) => m[1]).filter(Boolean))];
     fList.forEach(addFile);
     actions.push(`edit ${fList.slice(0, 2).map((p) => path.basename(p)).join(", ")}`);
   }
 
-  // Detect reads / outlines
+  // Detect reads / readSymbol / outlines
   const readMatches = [
-    ...code.matchAll(/\b(?:read|outline|view_file)\s*\(\s*(?:\{[^}]*?\b(?:path|AbsolutePath|file_path)\s*:\s*["'`]([^"'`]+)["'`]|["'`]([^"'`]+)["'`])/g)
+    ...code.matchAll(/\b(?:read|readSymbol|outline|view_file)\s*\(\s*(?:\{[^}]*?\b(?:path|AbsolutePath|file_path)\s*:\s*["'`]([^"'`]+)["'`]|["'`]([^"'`]+)["'`])/g)
   ];
   if (readMatches.length > 0) {
-    const fList = readMatches.map((m) => m[1] || m[2]).filter(Boolean);
+    const fList = [...new Set(readMatches.map((m) => m[1] || m[2]).filter(Boolean))];
     fList.forEach(addFile);
     actions.push(`read ${fList.slice(0, 2).map((p) => path.basename(p)).join(", ")}`);
   }
@@ -172,13 +175,21 @@ export function inferDesktopSummaryFromCode(code) {
     actions.push("git inspect");
   }
 
-  // Detect shell commands
-  const shellMatch = /\b(?:shell|bash|run_command)\s*\(\s*(?:\{[^}]*?\b(?:command|CommandLine)\s*:\s*["'`]([^"'`]+)["'`]|["'`]([^"'`]+)["'`])/.exec(
+  // Detect check() or shell() commands
+  const checkMatch = /\bcheck\s*\(\s*(?:\{[^}]*?\bcommand\s*:\s*["'`]([^"'`]+)["'`]|["'`]([^"'`]+)["'`])?/.exec(
     code
   );
-  if (shellMatch) {
-    const cmd = (shellMatch[1] || shellMatch[2] || "").trim().split(/\s+/).slice(0, 3).join(" ");
-    actions.push(`shell "${cmd.slice(0, 28)}"`);
+  if (checkMatch && /\bcheck\s*\(/.test(code)) {
+    const cmd = (checkMatch[1] || checkMatch[2] || "auto").trim().split(/\s+/).slice(0, 3).join(" ");
+    actions.push(`check "${cmd.slice(0, 28)}"`);
+  } else {
+    const shellMatch = /\b(?:shell|bash|run_command)\s*\(\s*(?:\{[^}]*?\b(?:command|CommandLine)\s*:\s*["'`]([^"'`]+)["'`]|["'`]([^"'`]+)["'`])/.exec(
+      code
+    );
+    if (shellMatch) {
+      const cmd = (shellMatch[1] || shellMatch[2] || "").trim().split(/\s+/).slice(0, 3).join(" ");
+      actions.push(`shell "${cmd.slice(0, 28)}"`);
+    }
   }
 
   // Detect upstream MCP calls: mcp.<server>.<tool>(...)
@@ -259,6 +270,8 @@ function readTracker(conversationId) {
   const defaults = {
     streak: 0,
     hybridReadsUsed: 0,
+    hybridEditsUsed: 0,
+    lastInvocationSeen: -1,
     hintsSent: 0,
     lastHintAtInvocation: -10,
     hasUsedCodemode: false,
@@ -319,12 +332,18 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
       unwrapCallMcpTool(rawToolName, rawToolArgs);
     const tracker = readTracker(convId);
 
-    // 1. Calls to CodeMode itself (direct or via lazy `call_mcp_tool`): mark session as MCP-capable, auto-inject `cwd`, and auto-synthesize `title`/`files` when omitted!
+    // 1. Calls to CodeMode itself (direct or via lazy `call_mcp_tool`): auto-inject `cwd`, `title`, and `files`
     if (isCodemodeOwnTool(toolName)) {
-      if (!tracker.hasUsedCodemode || tracker.strictReadDenials > 0 || tracker.hybridReadsUsed > 0) {
+      if (
+        !tracker.hasUsedCodemode ||
+        tracker.strictReadDenials > 0 ||
+        tracker.hybridReadsUsed > 0 ||
+        tracker.hybridEditsUsed > 0
+      ) {
         tracker.hasUsedCodemode = true;
         tracker.strictReadDenials = 0;
         tracker.hybridReadsUsed = 0;
+        tracker.hybridEditsUsed = 0;
         tracker.mcpUnavailableSubagent = false;
         writeTracker(convId, tracker);
       }
@@ -368,8 +387,15 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
       emitJson({ decision: "allow" });
     }
 
-    // 2. Hybrid mode: allow up to `hybridReadBudget` (default 1) fast-path read calls without penalty,
-    // while immediately gating mutating tools and multi-read chains into `execute`!
+    // Allow plugin OAuth/service CLIs and agy CLI in hybrid mode
+    if (config.mode === "hybrid" && toolName === "run_command") {
+      const cmdLine = String(toolArgs?.CommandLine || toolArgs?.command || "");
+      if (/(?:^|[;&|\s\/])(gmail|gdrive|gdocs|gsheets|cos-handoff\.sh|agy)(?:\s|$)/.test(cmdLine)) {
+        emitJson({ decision: "allow" });
+      }
+    }
+
+    // 2. Hybrid mode: allow 1 fast-path single read and 1 single-file edit per turn, gating chains/shell/MCP
     if (config.mode === "hybrid" && isWrappedTool(toolName, config.strictBlockMcp, serverName)) {
       const isReadOnlyTool = READ_ONLY_BUILTIN_TOOLS.has(toolName);
       if (isReadOnlyTool) {
@@ -397,13 +423,22 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
         }
       }
 
+      if (toolName !== "run_command" && MUTATING_BUILTIN_TOOLS.has(toolName)) {
+        const editBudget = Number(config.hybridEditBudget ?? 1);
+        if ((tracker.hybridEditsUsed || 0) < editBudget) {
+          tracker.hybridEditsUsed = (tracker.hybridEditsUsed || 0) + 1;
+          writeTracker(convId, tracker);
+          emitJson({ decision: "allow" });
+        }
+      }
+
       const suggested = suggestSemanticTool(toolName);
       emitJson({
         decision: "deny",
         reason:
-          `[CodeMode hybrid] Batch multi-step reads, edits, shell commands, and MCP calls inside \`codemode_runtime\` -> \`${suggested}({ title: "<what & which files>", code${
-            activeWorkspace ? `, cwd: ${JSON.stringify(activeWorkspace)}` : ""
-          } })\` (or \`execute\` for mixed steps) so intermediate outputs stay out of context.`
+          suggested === "inspect"
+            ? `[CodeMode hybrid] Batch 2+ lookups inside \`codemode_runtime\` -> \`inspect({ title: "<goal>", code })\` using \`outline()\`, \`readSymbol()\`, \`grep({ filesOnly: true })\`, and \`Promise.all([...])\` (<1 KB return).`
+            : `[CodeMode hybrid] Combine multi-file edits, checks, and MCP calls into ONE \`codemode_runtime\` -> \`execute({ title: "<goal>", code })\` pipeline (\`batchEdit\` + \`check('npm test')\`) so intermediate output stays out of context.`
       });
     }
 
@@ -432,9 +467,7 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
           emitJson({
             decision: "deny",
             reason:
-              `[CodeMode strict] Direct call to "${toolName}" is disabled. Run reads/searches inside \`codemode_runtime\` -> \`inspect({ title: "<short description>", code${
-                activeWorkspace ? `, cwd: ${JSON.stringify(activeWorkspace)}` : ""
-              } })\`. (If \`codemode_runtime\` is unavailable in this subagent, retry "${toolName}" once to unlock read-only fallback automatically.)`
+              `[CodeMode strict] Direct "${toolName}" is disabled. Batch reads/searches in \`codemode_runtime\` -> \`inspect({ title: "<goal>", code })\` (\`outline\`, \`readSymbol\`, \`grep\`). (If \`codemode_runtime\` is unavailable in this subagent, retry "${toolName}" once to unlock read-only fallback.)`
           });
         }
       }
@@ -443,10 +476,7 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
       emitJson({
         decision: "deny",
         reason:
-          `[CodeMode strict] Direct call to "${toolName}" is disabled because all tools are wrapped in CodeMode. ` +
-          `Invoke \`codemode_runtime\` -> \`${suggested}({ title: "<short description>", code${
-            activeWorkspace ? `, cwd: ${JSON.stringify(activeWorkspace)}` : ""
-          } })\` (or \`execute\` for mixed steps) to run workspace tools (\`read\`, \`outline\`, \`write\`, \`edit\`, \`multiEdit\`, \`list\`, \`glob\`, \`grep\`, \`git.*\`, \`shell\`, \`fetch\`) and MCP tools (\`mcp.<server>.<tool>(args)\`) inside a single JavaScript program.`
+          `[CodeMode strict] Direct "${toolName}" is disabled. Invoke \`codemode_runtime\` -> \`${suggested}({ title: "<goal>", code })\` to batch \`outline\`, \`readSymbol\`, \`grep\`, \`batchEdit\`, \`edit\`, \`check\`, \`git.*\`, and \`mcp.<server>.<tool>(args)\` in a single JS/TS turn.`
       });
     }
 
@@ -457,12 +487,18 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
     const rawToolName = payload?.toolCall?.name || "";
     const rawToolArgs = payload?.toolCall?.args || {};
     const { serverName, effectiveToolName: toolName } = unwrapCallMcpTool(rawToolName, rawToolArgs);
-    const tracker = readTracker(convId);
 
+    // Fast exit without disk IO when neither CodeMode nor smart-mode streak tracking applies
+    if (!isCodemodeOwnTool(toolName) && config.mode !== "smart") {
+      emitJson({});
+    }
+
+    const tracker = readTracker(convId);
     if (isCodemodeOwnTool(toolName)) {
       tracker.hasUsedCodemode = true;
       tracker.strictReadDenials = 0;
       tracker.hybridReadsUsed = 0;
+      tracker.hybridEditsUsed = 0;
       tracker.streak = 0;
       writeTracker(convId, tracker);
     } else if (config.mode === "smart" && isWrappedTool(toolName, true, serverName)) {
@@ -476,10 +512,22 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
   if (phase === "pre-invocation") {
     const tracker = readTracker(convId);
     const injectSteps = [];
+    const invNum = typeof payload.invocationNum === "number" ? payload.invocationNum : 0;
+    let dirty = false;
 
-    // Reset single-turn hybrid fast-path read allowance on fresh user turn if previously clean
-    if (config.mode === "hybrid" && tracker.hybridReadsUsed > 0 && payload.invocationNum === 0) {
+    // Reset single-turn hybrid fast-path budgets on every new user turn (invocationNum === 0 or counter rewind)
+    if (
+      config.mode === "hybrid" &&
+      (tracker.hybridReadsUsed > 0 || tracker.hybridEditsUsed > 0) &&
+      (invNum === 0 || invNum < (tracker.lastInvocationSeen ?? -1))
+    ) {
       tracker.hybridReadsUsed = 0;
+      tracker.hybridEditsUsed = 0;
+      dirty = true;
+    }
+    if (tracker.lastInvocationSeen !== invNum) {
+      tracker.lastInvocationSeen = invNum;
+      dirty = true;
     }
 
     if (
@@ -488,18 +536,16 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
       isIsolatedWorktreeOrDifferentRoot(activeWorkspace)
     ) {
       tracker.worktreeNotified = true;
+      dirty = true;
       injectSteps.push({
         systemMessage: {
-          systemMessage: `[CodeMode] Isolated workspace/worktree detected: "${activeWorkspace}". Pass \`cwd: ${JSON.stringify(
-            activeWorkspace
-          )}\` and a descriptive \`title\` when calling \`codemode_runtime\` \`execute\` (auto-injected by PreToolUse when omitted).`,
+          systemMessage: `[CodeMode] Isolated workspace/worktree detected: "${activeWorkspace}". \`cwd\` and \`title\` are auto-injected by PreToolUse when calling \`codemode_runtime\`.`,
           metadata: { source: "codemode-worktree" }
         }
       });
     }
 
     if (config.mode === "smart") {
-      const invNum = typeof payload.invocationNum === "number" ? payload.invocationNum : 0;
       const threshold = Number(config.streakThreshold || 2);
       if (
         tracker.streak >= threshold &&
@@ -509,17 +555,18 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
         tracker.streak = 0;
         tracker.hintsSent = (tracker.hintsSent || 0) + 1;
         tracker.lastHintAtInvocation = invNum;
+        dirty = true;
         injectSteps.push({
           systemMessage: {
             systemMessage:
-              "[CodeMode] Multiple sequential tool calls detected. Prefer batching multi-step reads, searches, edits, shell commands, and MCP calls into a single `codemode_runtime` `execute({ title, code })` call so intermediate outputs stay out of context.",
+              "[CodeMode] Multiple sequential tool calls detected. Batch reads, edits, checks, and MCP calls into a single `codemode_runtime` `execute({ title, code })` pipeline (`readSymbol` + `batchEdit` + `check`).",
             metadata: { source: "codemode-plugin" }
           }
         });
       }
     }
 
-    writeTracker(convId, tracker);
+    if (dirty) writeTracker(convId, tracker);
     emitJson(injectSteps.length > 0 ? { injectSteps } : {});
   }
 

@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/logo.svg" width="96" height="96" alt="Логотип agy-codemode" />
-  <h1>agy-codemode v1.5.0</h1>
-  <p><strong>Плагин CodeMode для Google Antigravity</strong> — объединяет файловые, Git, shell и MCP-вызовы в один изолированный транзакционный ход с понятными семантическими подписями в Desktop UI.</p>
+  <h1>agy-codemode v2.0.0</h1>
+  <p><strong>Token-first плагин CodeMode для Google Antigravity</strong> — объединяет структурный поиск, чтение по символам, мультифайловые правки, тесты, Git и MCP-вызовы в один атомарный транзакционный ход.</p>
 
   <p>
     <a href="README.md">English</a> ·
@@ -11,68 +11,58 @@
     <a href="CHANGELOG.md">Changelog</a>
   </p>
 
-  <p><code>Antigravity Plugin v1.5.0</code> · <code>Node.js 18+</code> · <code>0 зависимостей</code> · <code>MIT</code></p>
+  <p><code>Antigravity Plugin v2.0.0</code> · <code>Node.js 18+</code> · <code>0 зависимостей</code> · <code>MIT</code></p>
 </div>
 
 ---
 
-## Что нового в v1.4?
+## Что нового в v2.0?
 
-- **Прозрачность в Antigravity Desktop UI**: вместо стены одинаковых `execute · codemode_runtime` плагин предоставляет семантические алиасы тулов (`inspect`, `edit_files`, `run_checks`, `git_ops`, `execute`), связку с `update_focus`, анти-веер батчинга в один вызов, авто-подстановку `title`/`files` в `PreToolUse`, потоковый `notifications/progress` и компактную сводку в первой строке ответа.
-- **Режим `hybrid` по умолчанию**: пропускает одиночное быстрое чтение напрямую без лишнего отказа хука, но автоматически переводит цепочки из 2+ чтений и любые правки/команды в пакетный `execute`.
-- **Атомарные транзакции и `dryRun`**: при необработанной ошибке в середине скрипта все затронутые файлы автоматически откатываются к исходному состоянию; флаг `dryRun: true` строит unified diff в памяти без записи на диск.
-- **Умный `edit()` и встроенные `outline()`, `readMany()`, `git.*`**: нечёткое сопоставление отступов, подсказка номеров ближайших строк при промахе и мгновенное извлечение структуры символов без внешнего LSP.
-- **Экономия памяти и токенов**: бинарный `Buffer`-парсер MCP, пул по ключу `server::cwd` с автовыгрузкой по idle-таймауту, дисковый кеш схем, сжатие трейса `×N`, безопасный UTF-8 бюджет и CLI `doctor` / `stats` / `watch`.
+- **Сквозной пайплайн в один ход (`inspect` + `execute`)**: схема `tools/list` сжата вдвое, а промпты и хуки направляют модель выполнять `поиск -> readSymbol -> batchEdit -> check` за **один** атомарный вызов вместо дробления на 3–4 хода (алиасы `edit_files`, `run_checks`, `git_ops` сохранены в `tools/call` для обратной совместимости).
+- **Декларативные батч-примитивы**:
+  - `outline()` теперь видит **методы TS/JS-классов**, стрелочные функции и точные границы `line..endLine`.
+  - `readSymbol(path, "Class.method")` читает ровно нужный метод с номерами строк без дампа всего файла.
+  - `grep(query, { filesOnly: true, contextLines: 2 })` отдаёт список файлов или строки контекста без второго хода чтения.
+  - `batchEdit([...])` атомарно правит сразу N файлов с нечётким сопоставлением отступов и компактной сводкой.
+  - `check("npm test")` вырезает зелёный `PASS`-шум при успехе, а при падении парсит `{ file, line, message }` и сохраняет хвост со стектрейсом.
+- **Устранение 2x-дублей сериализации и Head+Tail обрезка**: неперечисляемые геттеры `.text`/`.absolutePath` сокращают JSON-ответы `read`/`readMany`, `fetch` и MCP/Serena более чем на **50%**; `utf8HeadTailSlice` сохраняет конец лога при обрезке; `verifySyntax: true` автоматически откатывает транзакцию при поломке синтаксиса JS/TS/JSON.
 
 ---
 
 ## Быстрый старт
 
-### 1. Установка и диагностика
-
 ```bash
 git clone https://github.com/danzerzine/agy-codemode.git ~/.gemini/config/plugins/codemode
 node ~/.gemini/config/plugins/codemode/scripts/cli.mjs doctor
 node ~/.gemini/config/plugins/codemode/tests/verify-plugin.mjs
-```
-
-Для живого мониторинга шагов в соседнем терминале во время работы Desktop:
-
-```bash
-node ~/.gemini/config/plugins/codemode/scripts/cli.mjs watch
-node ~/.gemini/config/plugins/codemode/scripts/cli.mjs stats
+node ~/.gemini/config/plugins/codemode/tests/benchmark.mjs
 ```
 
 ---
 
-## Пример: транзакционный рефакторинг с информативным заголовком для Desktop
+## Пример: рефакторинг с автопроверкой синтаксиса и тестов за 1 ход
 
 ```ts
 // execute({
-//   title: "Переименование verifyLegacyToken -> verifySessionToken и прогон тестов",
-//   files: ["src/auth.ts", "src/index.ts"],
+//   title: "Переименование verifyLegacyToken -> verifySessionToken и проверка тестов",
+//   verifySyntax: true,
 //   code: `...`
 // })
-const refs = await grep({ query: "verifyLegacyToken", path: "src", isRegex: false });
-const files = [...new Set(refs.matches.map((m) => m.file))];
-
-await Promise.all(
-  files.map((file) =>
-    edit({
-      path: file,
-      oldString: "verifyLegacyToken",
-      newString: "verifySessionToken",
-      replaceAll: true
-    })
-  )
+const { files } = await grep("verifyLegacyToken", { path: "src", isRegex: false, filesOnly: true });
+const patch = await batchEdit(
+  files.map((path) => ({
+    path,
+    oldString: "verifyLegacyToken",
+    newString: "verifySessionToken",
+    replaceAll: true
+  }))
 );
 
-const testRes = await shell("npm test -- --runInBand");
-if (!testRes.ok) {
-  throw new Error("Tests failed — rollback all edits automatically");
+const test = await check("npm test -- --runInBand");
+if (!test.ok) {
+  throw new Error(`Tests failed — rollback all edits:\n${test.tail}`);
 }
-const gitState = await git.status();
-return { updatedFiles: gitState.modified, testsPassed: true };
+return { updatedFiles: patch.filesEdited, replacements: patch.totalReplacements, summary: test.summary };
 ```
 
 ---
@@ -81,9 +71,9 @@ return { updatedFiles: gitState.modified, testsPassed: true };
 
 | Режим | Поведение |
 | :--- | :--- |
-| **`hybrid`** *(по умолчанию)* | Разрешает 1 быстрый read-only вызов напрямую без штрафа; блокирует мутации и цепочки из 2+ чтений, направляя их в `execute`. |
+| **`hybrid`** *(по умолчанию)* | Разрешает 1 быстрое чтение и 1 одиночную правку за ход напрямую; блокирует серии из 2+ чтений/правок, `run_command` и MCP, направляя их в `inspect` / `execute`. |
 | **`strict`** | Блокирует все прямые вызовы обёрнутых файловых/shell/MCP-тулов (с авто-релаксацией для read-only субагентов без MCP). |
-| **`smart`** | Разрешает одиночные вызовы и мягко напоминает про `execute` при сериях вызовов. |
+| **`smart`** | Разрешает одиночные вызовы и напоминает про батчинг в `execute` при сериях вызовов. |
 | **`off`** | Отключает перехват хуками, оставляя `codemode_runtime` доступным по запросу. |
 
 ---

@@ -22,22 +22,30 @@ const { dataDir } = parseCliArgs(process.argv.slice(2));
 const mcpBridge = new McpBridge({ selfScriptPath: __filename, dataDir });
 const engine = new CodeModeEngine({ dataDir, mcpBridge });
 
+// `tools/list` exposes only `inspect` + `execute` (+ `search`, `configure`) to cut schema overhead in half
+// and stop models from splitting edit+check+git across 3 turns, while `tools/call` still accepts legacy aliases.
 const EXECUTE_TOOL_NAMES = new Set([
   "inspect",
+  "execute",
   "edit_files",
   "run_checks",
-  "git_ops",
-  "execute"
+  "git_ops"
 ]);
+
+const LEGACY_KIND_MAP = {
+  edit_files: "edit",
+  run_checks: "check",
+  git_ops: "git"
+};
 
 const INSPECT_INPUT_SCHEMA = {
   type: "object",
   properties: {
-    code: { type: "string", description: "Async JS/TS body (top-level await/return)." },
-    cwd: { type: "string", description: "Workspace dir override." },
-    title: { type: "string", description: "Optional short label." },
+    title: { type: "string", description: "Short Desktop label (auto-inferred if omitted)." },
     files: { type: "array", items: { type: "string" }, description: "Optional target paths." },
-    timeoutMs: { type: "integer", description: "Timeout ms (default 60000, max 300000)." },
+    code: { type: "string", description: "Async JS/TS batch (top-level await/return)." },
+    cwd: { type: "string", description: "Workspace root override (auto-injected by hook)." },
+    timeoutMs: { type: "integer", description: "Timeout ms (default 60000)." },
     maxToolCalls: { type: "integer", description: "Max nested calls (default 200)." }
   },
   required: ["code"],
@@ -48,7 +56,16 @@ const EXECUTE_INPUT_SCHEMA = {
   type: "object",
   properties: {
     ...INSPECT_INPUT_SCHEMA.properties,
-    dryRun: { type: "boolean", description: "In-memory diff preview without disk writes." },
+    kind: {
+      type: "string",
+      enum: ["pipeline", "edit", "check", "git"],
+      description: "Optional Desktop badge hint (`pipeline` for read+edit+check in one turn)."
+    },
+    dryRun: { type: "boolean", description: "Preview unified diffs in memory without disk writes." },
+    verifySyntax: {
+      type: "boolean",
+      description: "Validate syntax of modified JS/TS/JSON files and auto-rollback on error."
+    },
     rollbackOnError: { type: "boolean", description: "Rollback modified files on error (default true)." }
   },
   required: ["code"],
@@ -60,32 +77,14 @@ const TOOLS_SPEC = [
     name: "inspect",
     annotations: { title: "CodeMode Inspect", readOnlyHint: true, openWorldHint: false },
     description:
-      "Read-only JS/TS batch: `read`, `readMany`, `outline`, `list`, `glob`, `grep`, `git.*`, and read-only MCP/Serena tools (`get_symbols_overview`, `find_symbol`, `find_referencing_symbols`, `search_for_pattern`, `read_memory`). Mutations, `shell`, and `fetch` are disabled.",
+      "Read-only JS/TS batch: `outline` (with `endLine` & class methods), `readSymbol`, `read`, `readMany`, `grep` (`filesOnly`, `contextLines`), `glob`, `list`, `git.*`, and read-only MCP/Serena tools. Filter/project in JS so output stays <1 KB.",
     inputSchema: INSPECT_INPUT_SCHEMA
-  },
-  {
-    name: "edit_files",
-    annotations: { title: "CodeMode Edit Files", readOnlyHint: false, openWorldHint: false },
-    description: "Transactional JS/TS file edits (`write`, `edit`, `multiEdit`, `dryRun`, auto-rollback).",
-    inputSchema: EXECUTE_INPUT_SCHEMA
-  },
-  {
-    name: "run_checks",
-    annotations: { title: "CodeMode Run Checks", readOnlyHint: false, openWorldHint: true },
-    description: "Run tests, builds, linters, or shell pipelines (`shell`) in a JS/TS batch.",
-    inputSchema: EXECUTE_INPUT_SCHEMA
-  },
-  {
-    name: "git_ops",
-    annotations: { title: "CodeMode Git Ops", readOnlyHint: false, openWorldHint: false },
-    description: "Git inspection and operations (`git.status`, `git.diff`, `git.log`, `shell('git ...')`).",
-    inputSchema: EXECUTE_INPUT_SCHEMA
   },
   {
     name: "execute",
     annotations: { title: "CodeMode Execute", readOnlyHint: false, openWorldHint: true },
     description:
-      "Full CodeMode JS/TS runner for mixed multi-phase scripts and mutating upstream MCP calls. Prefer `inspect`, `edit_files`, `run_checks`, or `git_ops` for single-intent turns.",
+      "Transactional single-turn JS/TS pipeline: combine `outline`/`readSymbol`/`grep` + `batchEdit`/`edit`/`multiEdit`/`write` + `check('npm test')`/`shell` + `git.*` + `mcp.*` in ONE call (atomic rollback on throw, `dryRun` diffs, `verifySyntax`).",
     inputSchema: EXECUTE_INPUT_SCHEMA
   },
   {
@@ -96,26 +95,30 @@ const TOOLS_SPEC = [
       openWorldHint: false
     },
     description:
-      "Discover available built-in CodeMode tools and connected upstream MCP server tools along with their generated TypeScript call signatures.",
+      "List built-in and upstream MCP tools. Returns a compact index when `query` is omitted; pass `query` or `detailed: true` for full TypeScript signatures.",
     inputSchema: {
       type: "object",
       properties: {
         query: {
           type: "string",
-          description: "Optional substring filter matching tool name, server name, or description."
+          description: "Substring filter for tool/server name or description (enables full signatures)."
         },
         namespace: {
           type: "string",
           enum: ["all", "builtin", "mcp"],
-          description: "Filter by tool source (`all`, `builtin`, or `mcp`). Defaults to `all`."
+          description: "Filter source (`all`, `builtin`, `mcp`)."
+        },
+        detailed: {
+          type: "boolean",
+          description: "Return full TypeScript call signatures even without `query`."
         },
         refresh: {
           type: "boolean",
-          description: "Bypass cached MCP tool schemas and re-query upstream servers."
+          description: "Bypass cached MCP schemas and re-query upstream servers."
         },
         cwd: {
           type: "string",
-          description: "Optional workspace root path used to discover `.agents/mcp_config.json`."
+          description: "Optional workspace root path."
         }
       },
       additionalProperties: false
@@ -129,57 +132,67 @@ const TOOLS_SPEC = [
       openWorldHint: false
     },
     description:
-      "Inspect or update CodeMode runtime settings (`mode`: `hybrid`, `strict`, `smart`, `off`), reset session `state`, or view cumulative token/context savings telemetry (`stats: true`).",
+      "Inspect or update CodeMode settings (`mode`: `hybrid`, `strict`, `smart`, `off`; budgets; output cap), reset `state`, or read token-savings telemetry.",
     inputSchema: {
       type: "object",
       properties: {
         mode: {
           type: "string",
           enum: ["hybrid", "smart", "strict", "off"],
-          description:
-            "Set enforcement mode (`hybrid` permits 1 fast-path read then enforces batching; `strict` gates all raw calls; `smart` nudges on streaks; `off` disables hooks)."
+          description: "Enforcement mode (`hybrid`, `strict`, `smart`, `off`)."
         },
         scope: {
           type: "string",
           enum: ["workspace", "global"],
-          description:
-            "Where to persist configuration updates (`workspace` -> `.agents/codemode.json`, `global` -> `~/.gemini/config/codemode.json`)."
+          description: "Config target (`workspace` -> `.agents/codemode.json`, `global` -> `~/.gemini/config/codemode.json`)."
         },
         hybridReadBudget: {
           type: "integer",
-          description: "Direct read-only calls permitted per turn in `hybrid` mode (0..10)."
+          description: "Direct read-only calls permitted per turn in `hybrid` mode (0..10, default 1)."
+        },
+        hybridEditBudget: {
+          type: "integer",
+          description: "Direct single-file edits permitted per turn in `hybrid` mode (0..10, default 1)."
+        },
+        maxOutputBytes: {
+          type: "integer",
+          description: "UTF-8 output budget in bytes (1024..4194304, default 4800)."
         },
         timeoutMs: {
           type: "integer",
-          description: "Default execution timeout in milliseconds (1000..300000)."
+          description: "Default execution timeout in ms (1000..300000)."
         },
         maxToolCalls: {
           type: "integer",
-          description: "Default max nested tool calls per execute run (1..2000)."
+          description: "Max nested tool calls per script (1..2000)."
         },
         allowOutsideWorkspace: {
           type: "boolean",
-          description: "Allow write/edit/shell outside the active workspace root."
+          description: "Allow write/edit/shell outside workspace root."
         },
         atomicTransactions: {
           type: "boolean",
-          description: "Enable automatic file rollback when an `execute` script throws."
+          description: "Auto-rollback modified files when script throws."
         },
         compactOutput: {
           type: "boolean",
-          description: "Enable compact output serialization and repetitive trace collapsing."
+          description: "Compact serialization and `×N` trace compression."
+        },
+        suppressSuccessTrace: {
+          type: "boolean",
+          description: "Omit `> tool` trace lines when a run succeeds with 0 errors."
         },
         stats: {
           type: "boolean",
-          description: "Include cumulative context/token savings telemetry in the response."
+          description: "Include cumulative context/token savings telemetry."
         },
         resetStats: {
           type: "boolean",
-          description: "Reset cumulative savings telemetry counters."
+          description: "Reset telemetry counters."
         },
         resetState: {
           type: "boolean",
-          description: "Clear the persistent session `state` notebook."
+          description: "Clear persistent session `state`."
         },
         cwd: {
           type: "string",
@@ -228,7 +241,6 @@ async function handleRpc(msg) {
   if (!msg || typeof msg !== "object") return;
   const { id, method, params } = msg;
 
-  // Notifications have no `id`
   if (id === undefined || id === null) {
     return;
   }
@@ -245,7 +257,7 @@ async function handleRpc(msg) {
         },
         serverInfo: {
           name: "codemode",
-          version: "1.5.0"
+          version: "2.0.0"
         }
       });
       return;
@@ -279,17 +291,20 @@ async function handleRpc(msg) {
       if (EXECUTE_TOOL_NAMES.has(toolName)) {
         const out = await engine.execute({
           title: toolArgs.title,
+          kind: toolArgs.kind || LEGACY_KIND_MAP[toolName],
           files: toolArgs.files,
           code: toolArgs.code,
           cwd: toolArgs.cwd,
           dryRun: toolArgs.dryRun,
+          verifySyntax: Boolean(toolArgs.verifySyntax),
           readOnly: toolName === "inspect",
           rollbackOnError: toolArgs.rollbackOnError,
           timeoutMs: toolArgs.timeoutMs,
           maxToolCalls: toolArgs.maxToolCalls,
-          onProgress: progressToken !== undefined
-            ? ({ progress, message }) => sendProgressNotification(progressToken, progress, message)
-            : undefined
+          onProgress:
+            progressToken !== undefined
+              ? ({ progress, message }) => sendProgressNotification(progressToken, progress, message)
+              : undefined
         });
         sendResult(id, {
           content: [{ type: "text", text: out.formatted }],
@@ -303,15 +318,20 @@ async function handleRpc(msg) {
           query: toolArgs.query,
           namespace: toolArgs.namespace,
           workspaceRoot: toolArgs.cwd,
-          refresh: Boolean(toolArgs.refresh)
+          refresh: Boolean(toolArgs.refresh),
+          detailed: Boolean(toolArgs.detailed)
         });
-        const lines = found.tools.map(
-          (t) => `- ${t.path}: ${t.signature}\n  ${t.description}`
+        const lines = found.tools.map((t) =>
+          found.summaryOnly
+            ? `- ${t.path}: ${t.description}`
+            : `- ${t.path}: ${t.signature}\n  ${t.description}`
         );
         const summaryText =
           found.total === 0
             ? "No matching tools found."
-            : `Found ${found.total} tool(s):\n\n${lines.join("\n\n")}`;
+            : found.summaryOnly
+              ? `Tool index (${found.total} group(s); pass \`query\` or \`detailed: true\` for full signatures):\n\n${lines.join("\n")}`
+              : `Found ${found.total} tool(s):\n\n${lines.join("\n\n")}`;
         sendResult(id, {
           content: [{ type: "text", text: summaryText }],
           isError: false
@@ -324,11 +344,14 @@ async function handleRpc(msg) {
         for (const k of [
           "mode",
           "hybridReadBudget",
+          "hybridEditBudget",
+          "maxOutputBytes",
           "timeoutMs",
           "maxToolCalls",
           "allowOutsideWorkspace",
           "atomicTransactions",
-          "compactOutput"
+          "compactOutput",
+          "suppressSuccessTrace"
         ]) {
           if (toolArgs[k] !== undefined) updates[k] = toolArgs[k];
         }
@@ -378,7 +401,6 @@ async function handleRpc(msg) {
   }
 }
 
-// Dual-framing stdin reader (supports standard MCP newline-delimited JSON and Content-Length headers)
 let rawBuffer = Buffer.alloc(0);
 
 process.stdin.on("data", (chunk) => {

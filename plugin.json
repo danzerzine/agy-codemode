@@ -2,14 +2,14 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "codemode",
   "displayName": "CodeMode",
-  "version": "1.5.0",
-  "description": "Programmable 1x CodeMode runtime for Google Antigravity with Desktop live activity labels, atomic file transactions, fuzzy edits, and lazy MCP pooling.",
+  "version": "2.0.0",
+  "description": "Token-first 1x CodeMode runtime for Google Antigravity with symbol-sliced reads, declarative multi-file batching, smart test diagnostics, atomic rollback, and zero-dup MCP pooling.",
   "logo": "assets/logo.svg",
   "repository": "https://github.com/danzerzine/agy-codemode",
   "suggestedPrompts": [
-    "Проанализируй архитектуру проекта и точки входа за один вызов CodeMode",
-    "Найди все TODO и FIXME по репозиторию и сгруппируй их по модулям через CodeMode",
-    "Покажи статистику экономии контекста и доступные MCP-инструменты CodeMode"
+    "Проанализируй архитектуру проекта через inspect (glob + outline + readSymbol) за один ход",
+    "Проведи транзакционный рефакторинг по репозиторию через batchEdit + check в один вызов execute",
+    "Покажи статистику экономии токенов и индекс доступных MCP-инструментов CodeMode"
   ],
   "author": {
     "name": "CodeMode Contributors",
@@ -23,6 +23,6 @@
     "batching",
     "transactions",
     "refactoring",
-    "automation"
+    "token-efficiency"
   ]
 }

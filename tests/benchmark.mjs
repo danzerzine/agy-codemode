@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * Repeatable offline benchmark suite for agy-codemode (0 API cost).
+ * Repeatable offline benchmark suite for agy-codemode v2.0 (0 API cost).
  * Measures:
- *   1. Static per-turn prompt & MCP schema token footprint
- *   2. Context byte/token savings across 4 realistic coding scenarios (Raw vs CodeMode)
- *   3. Runtime latency (VM execute, outline, mtime cache hit, PreToolUse hook)
+ *   1. Static per-turn prompt & MCP `tools/list` schema token footprint
+ *   2. Context byte/token savings across 5 realistic coding scenarios (Raw vs CodeMode v2.0)
+ *   3. Runtime latency (VM execute, readSymbol, mtime cache hit, PreToolUse hook)
  *
  * Usage:
  *   node tests/benchmark.mjs          # Human-readable Markdown report
@@ -91,7 +91,6 @@ async function main() {
   const tmpStreaks = path.join(tmpWs, ".cm-streaks");
 
   try {
-    // Prepare synthetic workspace: 20 x 120-line modules + 1 x 600-line module
     fs.mkdirSync(path.join(tmpWs, "src"), { recursive: true });
     let raw20FilesBytes = 0;
     for (let i = 0; i < 20; i++) {
@@ -103,7 +102,6 @@ async function main() {
     const rawBigFileBytes = utf8Bytes(bigContent);
     fs.writeFileSync(path.join(tmpWs, "src", "large.ts"), bigContent, "utf8");
 
-    // 1. Static prompt & schema footprint
     const agentsMd = fs.readFileSync(path.join(pluginRoot, "rules", "AGENTS.md"), "utf8");
     const toolsListInfo = await measureToolsListBytes(tmpWs, tmpData);
     const staticFootprint = {
@@ -116,58 +114,60 @@ async function main() {
 
     const engine = new CodeModeEngine({ dataDir: tmpData });
 
-    // 2. Scenario A: Multi-file scan (20 files)
+    // Scenario A: 20-file codebase scan using filesOnly grep + outline
     const scanRes = await engine.execute({
       cwd: tmpWs,
       readOnly: true,
       code: `
-        const hits = await grep({ query: "NEEDLE_V1", path: "src" });
+        const hits = await grep("NEEDLE_V1", { path: "src", isRegex: false, filesOnly: true });
         const outlines = await Promise.all(
-          hits.matches.slice(0, 5).map((m) => outline(m.file))
+          hits.files.slice(0, 5).map((f) => outline(f))
         );
         return {
-          totalMatches: hits.count,
-          sampleClasses: outlines.map((o) => ({ file: o.path, classes: o.symbols.filter((s) => s.kind === "class").map((s) => s.name) }))
+          totalFiles: hits.count,
+          sampleMethods: outlines.map((o) => ({
+            file: o.path,
+            methods: o.symbols.filter((s) => s.kind === "method").map((s) => s.container + "." + s.name)
+          }))
         };
       `
     });
     const cmScanBytes = utf8Bytes(scanRes.formatted);
 
-    // 3. Scenario B: Symbol-first read on 600-line file
+    // Scenario B: readSymbol() on 600-line file (class method extraction with exact endLine)
     const symRes = await engine.execute({
       cwd: tmpWs,
       readOnly: true,
       code: `
-        const map = await outline("src/large.ts");
-        const target = map.symbols.find((s) => s.name === "Service99");
-        const slice = await read({ path: "src/large.ts", startLine: target.line, endLine: target.line + 8, withLineNumbers: true });
-        return { symbol: target.name, line: target.line, snippet: slice.content };
+        const sym = await readSymbol("src/large.ts", "Service99.verifyToken");
+        return { symbol: sym.symbol, lines: sym.startLine + "-" + sym.endLine, body: sym.content };
       `
     });
     const cmSymBytes = utf8Bytes(symRes.formatted);
 
-    // 4. Scenario C: 6-file refactor + noisy ANSI test output
+    // Scenario C: 6-file declarative batchEdit + noisy ANSI test output via check()
     const ansiLines = Array.from(
       { length: 80 },
       (_, i) => `\x1b[32mPASS\x1b[0m \x1b[90msrc/mod${i % 20}.test.ts\x1b[0m (${10 + i}ms)`
     ).join("\n");
-    const rawRefactorBytes =
-      6 * 1200 + // 6 edit_file responses + diffs
-      utf8Bytes(ansiLines);
+    const rawRefactorBytes = 6 * 1200 + utf8Bytes(ansiLines);
     const refRes = await engine.execute({
       cwd: tmpWs,
+      verifySyntax: true,
       code: `
-        for (let i = 0; i < 6; i++) {
-          await edit({ path: "src/mod" + i + ".ts", oldString: "NEEDLE_V1", newString: "NEEDLE_V2" });
-        }
-        const testRun = await shell("node -e 'for(let i=0;i<80;i++) console.log(\\"\\x1b[32mPASS\\x1b[0m \\x1b[90msrc/mod\\"+(i%20)+\\".test.ts\\x1b[0m (\\"+(10+i)+\\"ms)\\")'");
-        const lines = testRun.stdout.trim().split("\\n");
-        return { edited: 6, testsPassed: lines.length, sample: lines[0] };
+        const edits = Array.from({ length: 6 }, (_, i) => ({
+          path: "src/mod" + i + ".ts",
+          oldString: "NEEDLE_V1",
+          newString: "NEEDLE_V2"
+        }));
+        const patch = await batchEdit(edits);
+        const testRun = await check("node -e 'for(let i=0;i<80;i++) console.log(\\"\\\\x1b[32mPASS\\\\x1b[0m src/mod\\"+(i%20)+\\".test.ts\\"); console.log(\\"80 tests passed\\")'");
+        return { edited: patch.filesEdited, summary: testRun.summary };
       `
     });
     const cmRefactorBytes = utf8Bytes(refRes.formatted);
 
-    // 5. Scenario D: MCP / Serena payload deduplication (legacy with raw vs v1.5 compact)
+    // Scenario D: MCP / Serena payload (legacy 3x raw+text+structured vs v2.0 zero-dup structured-only)
     const serenaBody = JSON.stringify({
       symbols: Array.from({ length: 25 }, (_, i) => ({
         name: `Service${i}`,
@@ -181,11 +181,12 @@ async function main() {
       isError: false,
       raw: { content: [{ type: "text", text: serenaBody }], structuredContent: JSON.parse(serenaBody), isError: false }
     };
-    const v15McpObj = { text: serenaBody, structured: JSON.parse(serenaBody), isError: false };
+    const v20McpObj = { structured: JSON.parse(serenaBody), isError: false };
+    Object.defineProperty(v20McpObj, "text", { get: () => serenaBody, enumerable: false });
     const rawMcpBytes = utf8Bytes(JSON.stringify(legacyMcpObj));
-    const cmMcpBytes = utf8Bytes(JSON.stringify(v15McpObj));
+    const cmMcpBytes = utf8Bytes(JSON.stringify(v20McpObj));
 
-    // 6. Latency measurements
+    // Latency measurements
     const tExec0 = performance.now();
     for (let i = 0; i < 5; i++) {
       await engine.execute({ cwd: tmpWs, readOnly: true, code: "return 1 + 1;" });
@@ -207,7 +208,7 @@ async function main() {
       input: JSON.stringify({
         conversationId: "bench-hook",
         workspacePaths: [tmpWs],
-        toolCall: { name: "call_mcp_tool", args: { ServerName: "codemode_runtime", ToolName: "inspect", Arguments: { code: "return await read('src/large.ts');" } } }
+        toolCall: { name: "call_mcp_tool", args: { ServerName: "codemode_runtime", ToolName: "inspect", Arguments: { code: "return await readSymbol('src/large.ts', 'Service99.verifyToken');" } } }
       }),
       encoding: "utf8",
       env: { ...process.env, CODEMODE_TEMP_DIR: tmpStreaks }
@@ -215,10 +216,10 @@ async function main() {
     const hookMs = Number((performance.now() - tHook0).toFixed(2));
 
     const scenarios = [
-      { name: "20-file codebase scan (grep + outline)", rawBytes: raw20FilesBytes, cmBytes: cmScanBytes, rawTurns: 20, cmTurns: 1 },
-      { name: "Symbol-first read (600-line TS file)", rawBytes: rawBigFileBytes, cmBytes: cmSymBytes, rawTurns: 1, cmTurns: 1 },
-      { name: "6-file refactor + 80-line ANSI test log", rawBytes: rawRefactorBytes, cmBytes: cmRefactorBytes, rawTurns: 7, cmTurns: 1 },
-      { name: "Upstream MCP / Serena payload (no raw dup)", rawBytes: rawMcpBytes, cmBytes: cmMcpBytes, rawTurns: 1, cmTurns: 1 }
+      { name: "20-file codebase scan (grep filesOnly + outline methods)", rawBytes: raw20FilesBytes, cmBytes: cmScanBytes, rawTurns: 20, cmTurns: 1 },
+      { name: "readSymbol(Class.method) on 600-line TS file", rawBytes: rawBigFileBytes, cmBytes: cmSymBytes, rawTurns: 1, cmTurns: 1 },
+      { name: "6-file batchEdit + 80-line ANSI test suite via check()", rawBytes: rawRefactorBytes, cmBytes: cmRefactorBytes, rawTurns: 7, cmTurns: 1 },
+      { name: "Upstream MCP / Serena JSON payload (zero-dup structured)", rawBytes: rawMcpBytes, cmBytes: cmMcpBytes, rawTurns: 1, cmTurns: 1 }
     ].map((s) => ({
       ...s,
       rawTokens: estTokens(s.rawBytes),
@@ -244,7 +245,7 @@ async function main() {
     console.log("- rules/AGENTS.md: **" + staticFootprint.agentsMdBytes + " B** (~" + staticFootprint.agentsMdTokens + " tokens/turn)");
     console.log("- tools/list (" + staticFootprint.toolsListCount + " tools): **" + staticFootprint.toolsListBytes + " B** (~" + staticFootprint.toolsListTokens + " tokens)\n");
 
-    console.log("## 2. Context Savings (Raw Tools vs CodeMode)");
+    console.log("## 2. Context Savings (Raw Tools vs CodeMode v2.0)");
     console.log("| Scenario | Turns (Raw -> CM) | Raw Tokens | CodeMode Tokens | Saved |");
     console.log("|---|---:|---:|---:|---:|");
     for (const s of scenarios) {

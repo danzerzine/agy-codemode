@@ -3,11 +3,11 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import { getDefaultPluginDataDir, loadConfig, readLastSessionHint } from "./config.mjs";
-import { createBuiltinTools, utf8SafeSlice } from "./tools-builtin.mjs";
+import { createBuiltinTools, utf8HeadTailSlice } from "./tools-builtin.mjs";
 import { stripTypeScript } from "./ts-strip.mjs";
 
 const GUEST_BOOTSTRAP_SOURCE = `
-(function(__hostInvoke, __hostLog, __initialStateJson, __builtinNames) {
+(function(__hostInvoke, __hostLog, __initialStateJson, __builtinNames, __hostBuffer) {
   "use strict";
 
   const state = JSON.parse(__initialStateJson);
@@ -17,13 +17,53 @@ const GUEST_BOOTSTRAP_SOURCE = `
     return JSON.parse(JSON.stringify(val));
   }
 
+  function hydrateReadLike(obj) {
+    if (obj && typeof obj === "object") {
+      if ("content" in obj && !("text" in obj)) {
+        Object.defineProperty(obj, "text", {
+          get() { return this.content; },
+          enumerable: false,
+          configurable: true
+        });
+      }
+      if (Array.isArray(obj.files)) {
+        for (let i = 0; i < obj.files.length; i++) {
+          hydrateReadLike(obj.files[i]);
+        }
+      }
+    }
+    return obj;
+  }
+
+  function hydrateMcpLike(obj) {
+    if (obj && typeof obj === "object" && "structured" in obj && !("text" in obj)) {
+      Object.defineProperty(obj, "text", {
+        get() { return JSON.stringify(this.structured); },
+        enumerable: false,
+        configurable: true
+      });
+    }
+    return obj;
+  }
+
   async function invokeBuiltin(name, input) {
     const rawJson = await __hostInvoke("builtin", name, cloneToHost(input));
     const res = JSON.parse(rawJson);
     if (res && res.__cmError) {
       throw new Error(res.__cmError);
     }
-    return res.value;
+    const val = res.value;
+    if (name === "read" || name === "readMany" || name === "readSymbol" || name === "view_file" || name === "Read") {
+      return hydrateReadLike(val);
+    }
+    if ((name === "fetch" || name === "read_url_content" || name === "WebFetch") && val && "json" in val && !("text" in val)) {
+      Object.defineProperty(val, "text", {
+        get() { return JSON.stringify(this.json); },
+        enumerable: false,
+        configurable: true
+      });
+    }
+    return val;
   }
 
   async function mcpCall(server, tool, args) {
@@ -32,7 +72,7 @@ const GUEST_BOOTSTRAP_SOURCE = `
     if (res && res.__cmError) {
       throw new Error(res.__cmError);
     }
-    return res.value;
+    return hydrateMcpLike(res.value);
   }
 
   async function search(options) {
@@ -59,9 +99,26 @@ const GUEST_BOOTSTRAP_SOURCE = `
     return __hostInvoke("meta", "sleep", { ms: clamped }).then(() => undefined);
   }
 
+  const STR_KEY_MAP = {
+    grep: "query",
+    glob: "pattern",
+    shell: "command",
+    check: "command",
+    bash: "command",
+    fetch: "url"
+  };
   const tools = Object.create(null);
   for (const name of __builtinNames) {
-    const fn = (input) => invokeBuiltin(name, input);
+    const fn = (input, second, third) => {
+      if (name === "readSymbol" && typeof input === "string" && typeof second === "string") {
+        return invokeBuiltin("readSymbol", { ...(third || {}), path: input, symbol: second });
+      }
+      if (second && typeof second === "object" && typeof input === "string") {
+        const key = STR_KEY_MAP[name] || "path";
+        return invokeBuiltin(name, { ...second, [key]: input });
+      }
+      return invokeBuiltin(name, input);
+    };
     tools[name] = fn;
   }
 
@@ -118,16 +175,21 @@ const GUEST_BOOTSTRAP_SOURCE = `
     console: guestConsole,
     read: tools.read,
     readMany: tools.readMany,
+    readSymbol: tools.readSymbol,
     outline: tools.outline,
     write: tools.write,
     edit: tools.edit,
     multiEdit: tools.multiEdit,
+    batchEdit: tools.batchEdit,
+    checkSyntax: tools.checkSyntax,
     list: tools.list,
     glob: tools.glob,
     grep: tools.grep,
     shell: tools.shell,
+    check: tools.check,
     bash: tools.shell,
-    fetch: tools.fetch
+    fetch: tools.fetch,
+    Buffer: __hostBuffer
   });
 
   return () => JSON.stringify(state);
@@ -152,7 +214,7 @@ function summarizeList(items, maxShow = 4) {
   return `${arr.slice(0, maxShow).join(", ")} (+${arr.length - maxShow} more)`;
 }
 
-export function buildDesktopActivityBanner({ title, declaredFiles, activity, dryRun, rolledBackFiles }) {
+export function buildDesktopActivityBanner({ title, kind, declaredFiles, activity, dryRun, rolledBackFiles }) {
   const parts = [];
   if (dryRun) parts.push("DRY-RUN");
   if (rolledBackFiles && rolledBackFiles.length > 0) {
@@ -185,13 +247,18 @@ export function buildDesktopActivityBanner({ title, declaredFiles, activity, dry
   }
 
   const cleanTitle = typeof title === "string" ? title.trim() : "";
-  if (!cleanTitle && parts.length === 0) return "";
-  const head = cleanTitle ? `[CodeMode · ${cleanTitle}]` : "[CodeMode]";
+  const kindBadge = typeof kind === "string" && kind.trim() && !cleanTitle ? kind.trim() : "";
+  if (!cleanTitle && !kindBadge && parts.length === 0) return "";
+  const head = cleanTitle
+    ? `[CodeMode · ${cleanTitle}]`
+    : kindBadge
+      ? `[CodeMode · ${kindBadge}]`
+      : "[CodeMode]";
   return parts.length > 0 ? `${head} ${parts.join(" · ")}` : head;
 }
 
 export function compressTraceLines(trace) {
-  if (trace.length <= 6) return trace;
+  if (trace.length <= 2) return trace;
   const out = [];
   let i = 0;
   while (i < trace.length) {
@@ -211,7 +278,7 @@ export function compressTraceLines(trace) {
       j++;
     }
     const runLen = j - i;
-    if (runLen >= 5) {
+    if (runLen >= 3) {
       const preview = argsSamples.filter(Boolean).join("; ");
       out.push(`${toolName} ×${runLen}${preview ? ` [${preview}; ...]` : ""}`);
       i = j;
@@ -233,7 +300,6 @@ function serializeSmartResult(val, compactOutput) {
     }
   }
   try {
-    // Compact arrays of flat objects to 1 object per line (saves 25-40% tokens vs null, 2)
     if (
       Array.isArray(val) &&
       val.length > 1 &&
@@ -440,24 +506,38 @@ export class CodeModeEngine {
     }
   }
 
-  async searchTools({ query = "", namespace = "all", workspaceRoot, refresh = false } = {}) {
+  async searchTools({ query = "", namespace = "all", workspaceRoot, refresh = false, detailed = false } = {}) {
     const { config, paths } = loadConfig({ workspaceRoot, dataDir: this.dataDir });
     const builtins = createBuiltinTools({
       workspaceRoot: paths.workspaceRoot,
       allowOutsideWorkspace: config.allowOutsideWorkspace
     });
 
+    const q = String(query || "").trim().toLowerCase();
+    const summaryOnly = !q && !detailed;
+
     const items = [];
     if (namespace === "all" || namespace === "builtin" || namespace === "tools") {
-      items.push(...builtins.catalog);
+      if (summaryOnly) {
+        const names = builtins.catalog.map((c) => c.path.replace(/^tools\./, ""));
+        items.push({
+          path: "builtin",
+          namespace: "builtin",
+          toolCount: names.length,
+          tools: names,
+          description: `${names.length} built-in globals: ${names.join(", ")}`,
+          signature: "// Pass query='<tool>' or detailed=true for full TypeScript signatures"
+        });
+      } else {
+        items.push(...builtins.catalog);
+      }
     }
     if ((namespace === "all" || namespace === "mcp") && this.mcpBridge) {
       this.mcpBridge.workspaceRoot = paths.workspaceRoot;
-      const mcpItems = await this.mcpBridge.catalog({ connectAll: true, refresh });
+      const mcpItems = await this.mcpBridge.catalog({ connectAll: true, refresh, summaryOnly });
       items.push(...mcpItems);
     }
 
-    const q = String(query || "").trim().toLowerCase();
     const filtered = q
       ? items.filter(
           (item) =>
@@ -469,6 +549,7 @@ export class CodeModeEngine {
 
     return {
       total: filtered.length,
+      summaryOnly,
       tools: filtered
     };
   }
@@ -476,12 +557,14 @@ export class CodeModeEngine {
   async execute({
     code,
     title,
+    kind,
     files,
     cwd,
     timeoutMs,
     maxToolCalls,
     dryRun = false,
     readOnly = false,
+    verifySyntax = false,
     rollbackOnError,
     sessionId,
     onProgress
@@ -564,17 +647,19 @@ export class CodeModeEngine {
       "write",
       "edit",
       "multiEdit",
+      "batchEdit",
       "shell",
+      "check",
       "fetch"
     ]);
     const pendingHostCalls = new Set();
 
-    const hostInvoke = (kind, target, args) => {
+    const hostInvoke = (kindArg, target, args) => {
       const p = (async () => {
         if (aborted) {
           return JSON.stringify({ __cmError: "Execution timed out." });
         }
-        if (kind !== "meta" || target === "search") {
+        if (kindArg !== "meta" || target === "search") {
           callCount++;
           if (callCount > effectiveMaxCalls) {
             nestedErrors++;
@@ -585,10 +670,10 @@ export class CodeModeEngine {
         }
 
         try {
-          if (kind === "builtin") {
+          if (kindArg === "builtin") {
             if (readOnly && READ_ONLY_BLOCKED_BUILTINS.has(target)) {
               throw new Error(
-                `Tool "${target}" is disabled in read-only \`inspect\` mode. Use \`edit_files\`, \`run_checks\`, or \`execute\` instead.`
+                `Tool "${target}" is disabled in read-only \`inspect\` mode. Use \`execute\` instead.`
               );
             }
             const fn = builtins.all[target];
@@ -599,7 +684,7 @@ export class CodeModeEngine {
             return JSON.stringify({ value: value ?? null });
           }
 
-          if (kind === "mcp") {
+          if (kindArg === "mcp") {
             if (!this.mcpBridge) {
               throw new Error("MCP bridge is not initialized.");
             }
@@ -610,43 +695,47 @@ export class CodeModeEngine {
               builtins.activity.mcpCalls.push(`[skipped dryRun] ${srv}.${tl}`);
               return JSON.stringify({ value: { skippedInDryRun: true, text: "[dryRun] Upstream MCP call skipped." } });
             }
-          builtins.activity.mcpCalls.push(`${srv}.${tl}`);
-          const value = await this.mcpBridge.call(srv, tl, args, pushTrace, handleStepProgress, { readOnly });
-          if (value?.text) {
-            builtins.activity.sandboxBytes += Buffer.byteLength(value.text, "utf8");
-          }
-          if (value?.isError) nestedErrors++;
-          return JSON.stringify({ value });
-        }
-
-        if (kind === "meta") {
-          if (target === "sleep") {
-            await new Promise((r) => setTimeout(r, Math.min(10_000, Number(args?.ms || 0))));
-            return JSON.stringify({ value: null });
-          }
-          if (target === "search") {
-            pushTrace(`search [query=${args?.query || "*"}, namespace=${args?.namespace || "all"}]`);
-            const value = await this.searchTools({
-              query: args?.query,
-              namespace: args?.namespace,
-              workspaceRoot: paths.workspaceRoot,
-              refresh: Boolean(args?.refresh)
-            });
+            builtins.activity.mcpCalls.push(`${srv}.${tl}`);
+            const value = await this.mcpBridge.call(srv, tl, args, pushTrace, handleStepProgress, { readOnly });
+            if (typeof value?._rawBytes === "number") {
+              builtins.activity.sandboxBytes += value._rawBytes;
+            } else if (value?.text) {
+              builtins.activity.sandboxBytes += Buffer.byteLength(value.text, "utf8");
+            }
+            if (value?.isError) nestedErrors++;
             return JSON.stringify({ value });
           }
-          if (target === "describe") {
-            const all = await this.searchTools({
-              query: args?.path || "",
-              namespace: "all",
-              workspaceRoot: paths.workspaceRoot
-            });
-            const exact =
-              all.tools.find((t) => t.path === args?.path) || all.tools[0] || null;
-            return JSON.stringify({ value: exact });
-          }
-        }
 
-        throw new Error(`Unsupported host call kind "${kind}".`);
+          if (kindArg === "meta") {
+            if (target === "sleep") {
+              await new Promise((r) => setTimeout(r, Math.min(10_000, Number(args?.ms || 0))));
+              return JSON.stringify({ value: null });
+            }
+            if (target === "search") {
+              pushTrace(`search [query=${args?.query || "*"}, namespace=${args?.namespace || "all"}]`);
+              const value = await this.searchTools({
+                query: args?.query,
+                namespace: args?.namespace,
+                workspaceRoot: paths.workspaceRoot,
+                refresh: Boolean(args?.refresh),
+                detailed: Boolean(args?.detailed)
+              });
+              return JSON.stringify({ value });
+            }
+            if (target === "describe") {
+              const all = await this.searchTools({
+                query: args?.path || "",
+                namespace: "all",
+                workspaceRoot: paths.workspaceRoot,
+                detailed: true
+              });
+              const exact =
+                all.tools.find((t) => t.path === args?.path) || all.tools[0] || null;
+              return JSON.stringify({ value: exact });
+            }
+          }
+
+          throw new Error(`Unsupported host call kind "${kindArg}".`);
         } catch (err) {
           nestedErrors++;
           return JSON.stringify({ __cmError: err?.message || String(err) });
@@ -672,11 +761,18 @@ export class CodeModeEngine {
       filename: "codemode-bootstrap.js"
     });
     const initFn = bootstrapScript.runInContext(context, { timeout: 5_000 });
+    const guestBuffer = Object.freeze({
+      byteLength: (s, enc) => Buffer.byteLength(String(s ?? ""), enc),
+      from: (...args) => Buffer.from(...args),
+      isBuffer: (b) => Buffer.isBuffer(b),
+      alloc: (size, fill, enc) => Buffer.alloc(size, fill, enc)
+    });
     const exportStateJson = initFn(
       hostInvoke,
       hostLog,
       JSON.stringify(currentSessionState),
-      Object.keys(builtins.all)
+      Object.keys(builtins.all),
+      guestBuffer
     );
 
     const jsBody = stripTypeScript(code);
@@ -728,6 +824,14 @@ ${jsBody}
       const rawEnvelopeJson = await Promise.race([executionPromise, timeoutPromise]);
       clearTimeout(timerId);
 
+      if (verifySyntax && !readOnly) {
+        const syn = await builtins.canonical.checkSyntax();
+        if (!syn.ok) {
+          const detail = syn.errors.map((e) => `${e.path}: ${e.message}`).join("\n");
+          throw new Error(`Syntax verification failed on modified file(s):\n${detail}`);
+        }
+      }
+
       const envelope = JSON.parse(String(rawEnvelopeJson));
       const hostResult = envelope.hasValue ? envelope.value : undefined;
 
@@ -739,6 +843,7 @@ ${jsBody}
       const durationMs = Date.now() - startedAt;
       const banner = buildDesktopActivityBanner({
         title,
+        kind,
         declaredFiles: files,
         activity: builtins.activity,
         dryRun
@@ -752,6 +857,7 @@ ${jsBody}
         result: hostResult,
         maxOutputBytes: config.maxOutputBytes,
         compactOutput: config.compactOutput,
+        suppressSuccessTrace: config.suppressSuccessTrace,
         callCount,
         errorCount: nestedErrors,
         sandboxBytes: builtins.activity.sandboxBytes,
@@ -807,6 +913,7 @@ ${jsBody}
 
       const banner = buildDesktopActivityBanner({
         title,
+        kind,
         declaredFiles: files,
         activity: builtins.activity,
         dryRun,
@@ -823,6 +930,7 @@ ${jsBody}
             : errMsg,
         maxOutputBytes: config.maxOutputBytes,
         compactOutput: config.compactOutput,
+        suppressSuccessTrace: false,
         callCount,
         errorCount: nestedErrors + 1,
         sandboxBytes: builtins.activity.sandboxBytes,
@@ -869,6 +977,7 @@ function formatExecutionOutput({
   error,
   maxOutputBytes,
   compactOutput,
+  suppressSuccessTrace = false,
   callCount,
   errorCount,
   sandboxBytes = 0,
@@ -880,9 +989,10 @@ function formatExecutionOutput({
     sections.push(banner);
   }
 
-  if (trace.length > 0) {
+  const showTrace = trace.length > 0 && (Boolean(error) || errorCount > 0 || !suppressSuccessTrace);
+  if (showTrace) {
     const compactedTrace = compactOutput ? compressTraceLines(trace) : trace;
-    const maxTraceLines = compactOutput && !error ? 8 : 55;
+    const maxTraceLines = compactOutput && !error ? 5 : 55;
     const cappedTrace =
       compactedTrace.length > maxTraceLines
         ? [
@@ -895,36 +1005,28 @@ function formatExecutionOutput({
 
   if (logs.length > 0) {
     const logJoined = logs.join("\n");
-    const slicedLogs = utf8SafeSlice(logJoined, Math.max(4096, Math.floor(maxOutputBytes * 0.25)));
-    sections.push(
-      `Logs:\n${slicedLogs.text}${slicedLogs.truncated ? "\n...[Logs truncated]" : ""}`
-    );
+    const slicedLogs = utf8HeadTailSlice(logJoined, Math.max(2048, Math.floor(maxOutputBytes * 0.25)), 0.3);
+    sections.push(`Logs:\n${slicedLogs.text}`);
   }
 
   if (dryRunDiffs.length > 0) {
     const diffJoined = dryRunDiffs.join("\n\n");
-    const slicedDiff = utf8SafeSlice(diffJoined, Math.max(8192, Math.floor(maxOutputBytes * 0.45)));
+    const slicedDiff = utf8HeadTailSlice(diffJoined, Math.max(4096, Math.floor(maxOutputBytes * 0.45)), 0.5);
     sections.push(
-      `Dry-Run Diff Preview (${dryRunDiffs.length} file${dryRunDiffs.length === 1 ? "" : "s"}):\n${
-        slicedDiff.text
-      }${slicedDiff.truncated ? "\n...[Diff preview truncated]" : ""}`
+      `Dry-Run Diff Preview (${dryRunDiffs.length} file${dryRunDiffs.length === 1 ? "" : "s"}):\n${slicedDiff.text}`
     );
   }
 
-  // Reserve budget for header/trace/footer so total response stays strictly bounded
   const usedSoFar = Buffer.byteLength(sections.join("\n\n"), "utf8");
-  const remainingBudget = Math.max(2048, maxOutputBytes - usedSoFar);
+  const remainingBudget = Math.max(1200, maxOutputBytes - usedSoFar);
 
   if (error) {
-    const slicedErr = utf8SafeSlice(error, remainingBudget);
+    const slicedErr = utf8HeadTailSlice(error, remainingBudget, 0.35);
     sections.push(`Error:\n${slicedErr.text}`);
   } else if (result !== undefined) {
     const serialized = serializeSmartResult(result, compactOutput);
-    const slicedOut = utf8SafeSlice(serialized, remainingBudget);
-    const outText = slicedOut.truncated
-      ? `${slicedOut.text}\n...[Truncated at ${remainingBudget} bytes (UTF-8 safe); filter/slice inside your CodeMode script to return less data]`
-      : slicedOut.text;
-    sections.push(`Output:\n${outText}`);
+    const slicedOut = utf8HeadTailSlice(serialized, remainingBudget, 0.35);
+    sections.push(`Output:\n${slicedOut.text}`);
   } else {
     sections.push("Output: (undefined)");
   }

@@ -235,7 +235,7 @@ class StdioMcpClient {
     await this.request("initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
-      clientInfo: { name: "antigravity-codemode-bridge", version: "1.5.0" }
+      clientInfo: { name: "antigravity-codemode-bridge", version: "2.0.0" }
     });
     this.notify("notifications/initialized", {});
   }
@@ -383,7 +383,7 @@ class HttpMcpClient {
     const headers = {
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
-      "User-Agent": "Antigravity-CodeMode/1.5"
+      "User-Agent": "Antigravity-CodeMode/2.0"
     };
     if (this.spec.headers && typeof this.spec.headers === "object") {
       for (const [k, v] of Object.entries(this.spec.headers)) {
@@ -448,7 +448,7 @@ class HttpMcpClient {
     await this._rpc("initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
-      clientInfo: { name: "antigravity-codemode-bridge", version: "1.5.0" }
+      clientInfo: { name: "antigravity-codemode-bridge", version: "2.0.0" }
     });
     await this._rpc("notifications/initialized", {}, true).catch(() => {});
     this.initialized = true;
@@ -632,8 +632,6 @@ export class McpBridge {
   /**
    * Ensures Serena is automatically pointed at `this.workspaceRoot` whenever the user
    * opens or switches projects in Desktop Antigravity — zero manual `activate_project` needed.
-   * For single-project Serena instances without `activate_project`, keeps a separate worktree-scoped
-   * pool entry (`serverKey::targetProject`) instead of thrashing/killing parallel `/swarm` workers!
    */
   async _ensureSerenaProjectReady(serverKey, spec, client, tools, requestedTool, onTrace) {
     const targetProject = this.workspaceRoot ? path.resolve(this.workspaceRoot) : null;
@@ -688,8 +686,6 @@ export class McpBridge {
       }
     }
 
-    // Single-project Serena without `activate_project` (e.g. `--context ide`):
-    // spawn/reuse a dedicated pool entry keyed by `serverKey::targetProject` so parallel worktrees coexist!
     if (client instanceof StdioMcpClient) {
       const scopedPoolKey = `${serverKey}::${targetProject}`;
       const scopedClient = this._getClient(serverKey, spec, scopedPoolKey);
@@ -710,8 +706,24 @@ export class McpBridge {
     return null;
   }
 
-  _formatToolDescriptors(serverKey, tools) {
+  _formatToolDescriptors(serverKey, tools, { summaryOnly = false } = {}) {
     const jsServer = toJsIdentifier(serverKey);
+    if (summaryOnly) {
+      const toolPaths = tools.map((t) => `mcp.${jsServer}.${toJsIdentifier(t.name)}`);
+      return [
+        {
+          path: `mcp.${jsServer}`,
+          server: serverKey,
+          namespace: "mcp",
+          toolCount: tools.length,
+          tools: toolPaths,
+          description: `${tools.length} tool(s): ${toolPaths.slice(0, 12).join(", ")}${
+            toolPaths.length > 12 ? `, ... (+${toolPaths.length - 12} more)` : ""
+          }`,
+          signature: `// Pass query="<tool>" or describe("mcp.${jsServer}.<tool>") for TypeScript signatures`
+        }
+      ];
+    }
     return tools.map((t) => {
       const jsTool = toJsIdentifier(t.name);
       const inputTs = t.inputSchema ? jsonSchemaToTs(t.inputSchema) : "Record<string, unknown>";
@@ -726,12 +738,12 @@ export class McpBridge {
         tool: t.name,
         namespace: "mcp",
         description: t.description || `MCP tool ${t.name} on ${serverKey}`,
-        signature: `${jsTool}(args: ${inputTs}): Promise<{ text: string; structured?: unknown; content?: unknown[]; isError: boolean }>`
+        signature: `${jsTool}(args: ${inputTs}): Promise<{ structured?: unknown; text: string; content?: unknown[]; isError: boolean }>`
       };
     });
   }
 
-  async catalog({ connectAll = true, refresh = false } = {}) {
+  async catalog({ connectAll = true, refresh = false, summaryOnly = false } = {}) {
     const specs = this.discoverServerSpecs();
     const descriptors = [];
 
@@ -741,13 +753,17 @@ export class McpBridge {
       const diskEntry = !refresh ? this.diskSchemaCache[serverKey] : null;
 
       if (!refresh && this.cachedTools.has(serverKey)) {
-        descriptors.push(...this._formatToolDescriptors(serverKey, this.cachedTools.get(serverKey)));
+        descriptors.push(
+          ...this._formatToolDescriptors(serverKey, this.cachedTools.get(serverKey), { summaryOnly })
+        );
         continue;
       }
 
       if (!refresh && diskEntry && diskEntry.hash === sigHash && Array.isArray(diskEntry.tools)) {
         this.cachedTools.set(serverKey, diskEntry.tools);
-        descriptors.push(...this._formatToolDescriptors(serverKey, diskEntry.tools));
+        descriptors.push(
+          ...this._formatToolDescriptors(serverKey, diskEntry.tools, { summaryOnly })
+        );
         continue;
       }
 
@@ -756,7 +772,7 @@ export class McpBridge {
           path: `mcp.${jsServer}.*`,
           server: serverKey,
           namespace: "mcp",
-          description: `Upstream MCP server "${serverKey}" (call search({ namespace: "mcp", refresh: true }) to inspect tools).`,
+          description: `Upstream MCP server "${serverKey}" (call search({ query: "${jsServer}", namespace: "mcp" }) to inspect tools).`,
           signature: `mcp.${jsServer}.<tool>(args?: Record<string, unknown>): Promise<McpCallResult>`
         });
         continue;
@@ -780,7 +796,7 @@ export class McpBridge {
           tools
         };
         this._saveDiskSchemaCache();
-        descriptors.push(...this._formatToolDescriptors(serverKey, tools));
+        descriptors.push(...this._formatToolDescriptors(serverKey, tools, { summaryOnly }));
       } catch (err) {
         descriptors.push({
           path: `mcp.${jsServer}`,
@@ -885,24 +901,43 @@ export class McpBridge {
     const nonTextBlocks = contentArr.filter((c) => c && c.type !== "text");
     const text = textParts.join("\n");
     let structured = raw?.structuredContent ?? null;
+    let parsedFromText = false;
     if (structured === null && text) {
       try {
         structured = JSON.parse(text);
+        parsedFromText = true;
       } catch {
         // plain text tool response
       }
     }
 
     const result = {
-      text,
       isError: Boolean(raw?.isError)
     };
     if (structured !== null) {
       result.structured = structured;
+      if (!parsedFromText && text) {
+        result.text = text;
+      } else {
+        // Avoid 2x JSON duplication when serializing MCP results; `.text` remains accessible as a non-enumerable getter.
+        Object.defineProperty(result, "text", {
+          get() {
+            return text || JSON.stringify(this.structured);
+          },
+          enumerable: false,
+          configurable: true
+        });
+      }
+    } else {
+      result.text = text;
     }
     if (nonTextBlocks.length > 0) {
       result.content = nonTextBlocks;
     }
+    Object.defineProperty(result, "_rawBytes", {
+      value: Buffer.byteLength(text || JSON.stringify(structured ?? ""), "utf8"),
+      enumerable: false
+    });
     return result;
   }
 

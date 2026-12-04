@@ -5,6 +5,8 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { stripVTControlCharacters } from "node:util";
+import vm from "node:vm";
+import { stripTypeScript } from "./ts-strip.mjs";
 
 const DEFAULT_IGNORED_DIRS = new Set([
   ".git",
@@ -18,6 +20,29 @@ const DEFAULT_IGNORED_DIRS = new Set([
   ".venv",
   "venv",
   "target"
+]);
+
+const RESERVED_METHOD_WORDS = new Set([
+  "if",
+  "for",
+  "while",
+  "switch",
+  "catch",
+  "function",
+  "return",
+  "throw",
+  "try",
+  "else",
+  "do",
+  "with",
+  "new",
+  "typeof",
+  "delete",
+  "await",
+  "yield",
+  "import",
+  "export",
+  "super"
 ]);
 
 function stripAnsi(str) {
@@ -96,22 +121,56 @@ export function utf8SafeSlice(str, maxBytes) {
   if (buf.length <= maxBytes) {
     return { text: String(str), truncated: false, totalBytes: buf.length };
   }
-  let end = maxBytes;
-  // Walk back over UTF-8 continuation bytes (10xxxxxx) so we never split a multi-byte character
+  let end = Math.max(0, maxBytes);
+  // Walk back over UTF-8 continuation bytes (10xxxxxx) so `end` lands on a clean codepoint boundary
   while (end > 0 && (buf[end] & 0xc0) === 0x80) {
     end--;
-  }
-  // Check if leading byte at `end` starts a multi-byte sequence that exceeds `maxBytes`
-  if (end > 0) {
-    const lead = buf[end - 1];
-    if (lead >= 0xc0) {
-      end--;
-    }
   }
   return {
     text: buf.subarray(0, end).toString("utf8"),
     truncated: true,
     totalBytes: buf.length
+  };
+}
+
+/**
+ * Slices UTF-8 text preserving BOTH head context and tail error stack traces (middle elision),
+ * without ever splitting multi-byte UTF-8 characters on either side of the cut.
+ */
+export function utf8HeadTailSlice(str, maxBytes, headRatio = 0.35) {
+  const s = String(str);
+  const buf = Buffer.from(s, "utf8");
+  if (buf.length <= maxBytes) {
+    return { text: s, truncated: false, totalBytes: buf.length, omittedBytes: 0 };
+  }
+  if (maxBytes < 256) {
+    const headOnly = utf8SafeSlice(s, maxBytes);
+    return { ...headOnly, omittedBytes: Math.max(0, buf.length - Buffer.byteLength(headOnly.text, "utf8")) };
+  }
+
+  const approxOmitted = Math.max(1, buf.length - maxBytes);
+  const markerTemplate = `\n...[elided ~${approxOmitted} bytes; filter/slice in JS for exact fields]...\n`;
+  const markerBytes = Buffer.byteLength(markerTemplate, "utf8");
+  const usable = Math.max(128, maxBytes - markerBytes);
+  let headEnd = Math.max(48, Math.floor(usable * headRatio));
+  while (headEnd > 0 && (buf[headEnd] & 0xc0) === 0x80) {
+    headEnd--;
+  }
+
+  const tailBudget = Math.max(48, usable - headEnd);
+  let tailStart = Math.max(headEnd, buf.length - tailBudget);
+  while (tailStart < buf.length && (buf[tailStart] & 0xc0) === 0x80) {
+    tailStart++;
+  }
+
+  const omittedBytes = Math.max(0, tailStart - headEnd);
+  const marker = `\n...[elided ${omittedBytes} bytes; filter/slice in JS]...\n`;
+  const text = buf.subarray(0, headEnd).toString("utf8") + marker + buf.subarray(tailStart).toString("utf8");
+  return {
+    text,
+    truncated: true,
+    totalBytes: buf.length,
+    omittedBytes
   };
 }
 
@@ -188,7 +247,6 @@ function buildCompactUnifiedDiff(relPath, beforeText, afterText, contextLines = 
     `+++ ${afterText === null ? "/dev/null" : "b/" + relPath}`
   ];
 
-  // Fast prefix/suffix trim for compact hunk generation
   let start = 0;
   while (start < a.length && start < b.length && a[start] === b[start]) start++;
   if (start === a.length && start === b.length) return null;
@@ -273,12 +331,167 @@ function findNearMissLines(sourceLines, needle) {
   return `\nClosest match in file:\n${snippet.join("\n")}`;
 }
 
+/**
+ * Computes net `{` minus `}` delta on a single source line while ignoring comments and string literals.
+ */
+function countLineBraces(line, state) {
+  let delta = 0;
+  let opened = false;
+  const n = line.length;
+  let i = 0;
+  while (i < n) {
+    const ch = line[i];
+    const next = line[i + 1];
+    if (state.inBlockComment) {
+      if (ch === "*" && next === "/") {
+        state.inBlockComment = false;
+        i += 2;
+      } else {
+        i++;
+      }
+      continue;
+    }
+    if (state.quote) {
+      if (ch === "\\") {
+        i += 2;
+        continue;
+      }
+      if (ch === state.quote) {
+        state.quote = null;
+      }
+      i++;
+      continue;
+    }
+    if (ch === "/" && next === "/") break;
+    if (ch === "/" && next === "*") {
+      state.inBlockComment = true;
+      i += 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      state.quote = ch;
+      i++;
+      continue;
+    }
+    if (ch === "{") {
+      delta++;
+      opened = true;
+    } else if (ch === "}") {
+      delta--;
+    }
+    i++;
+  }
+  return { delta, opened };
+}
+
+function computeBraceSymbolEndLine(lines, startIdx) {
+  const scanState = { inBlockComment: false, quote: null };
+  let depth = 0;
+  let sawOpen = false;
+  const limit = Math.min(lines.length, startIdx + 2000);
+  for (let i = startIdx; i < limit; i++) {
+    const { delta, opened } = countLineBraces(lines[i], scanState);
+    if (opened) sawOpen = true;
+    depth += delta;
+    if (sawOpen && depth <= 0) {
+      return i + 1;
+    }
+    if (!sawOpen && lines[i].includes(";")) {
+      return i + 1;
+    }
+  }
+  return Math.min(lines.length, startIdx + 1);
+}
+
+function parseDiagnosticsFromOutput(combinedText) {
+  const lines = combinedText.split(/\r?\n/);
+  const diagnostics = [];
+  const seen = new Set();
+
+  const pushDiag = (entry) => {
+    const key = `${entry.file || ""}:${entry.line || 0}:${entry.message}`;
+    if (seen.has(key) || diagnostics.length >= 20) return;
+    seen.add(key);
+    diagnostics.push(entry);
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    // TypeScript / GCC / Rust / Go / ESLint: path/file.ts(12,4): error TS... OR path/file.ts:12:4: error: ...
+    const parenMatch = /^([^\s:(]+\.[A-Za-z0-9]+)\((\d+),(\d+)\):\s*(.+)$/.exec(line);
+    if (parenMatch) {
+      pushDiag({
+        file: parenMatch[1],
+        line: Number(parenMatch[2]),
+        col: Number(parenMatch[3]),
+        message: parenMatch[4].slice(0, 200)
+      });
+      continue;
+    }
+
+    const colonMatch = /^([^\s:]+\.[A-Za-z0-9]+):(\d+)(?::(\d+))?:\s*(?:error|warning|ERR|FAIL)?[:\s]*(.+)$/i.exec(
+      line
+    );
+    if (colonMatch && !line.startsWith("http://") && !line.startsWith("https://")) {
+      pushDiag({
+        file: colonMatch[1],
+        line: Number(colonMatch[2]),
+        ...(colonMatch[3] ? { col: Number(colonMatch[3]) } : {}),
+        message: colonMatch[4].slice(0, 200)
+      });
+      continue;
+    }
+
+    // Vitest / Jest / Pytest FAIL header
+    const failSuite = /^(?:FAIL|FAILED|ERROR)\s+(.+)$/.exec(line);
+    if (failSuite) {
+      pushDiag({ message: line.slice(0, 200) });
+      continue;
+    }
+
+    // JS/Python runtime error headline
+    if (/^(?:AssertionError|TypeError|ReferenceError|SyntaxError|Error|E\s+AssertionError)[:\s]/.test(line)) {
+      pushDiag({ message: line.slice(0, 200) });
+    }
+  }
+
+  return diagnostics;
+}
+
+function detectDefaultCheckCommand(workspaceRoot) {
+  const pkgPath = path.join(workspaceRoot, "package.json");
+  if (fs.existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+      if (pkg?.scripts?.test && !pkg.scripts.test.includes("no test specified")) {
+        return "npm test";
+      }
+      if (pkg?.scripts?.typecheck) return "npm run typecheck";
+      if (pkg?.scripts?.check) return "npm run check";
+      if (pkg?.scripts?.build) return "npm run build";
+    } catch {
+      // ignore invalid package.json
+    }
+  }
+  if (fs.existsSync(path.join(workspaceRoot, "Cargo.toml"))) return "cargo check";
+  if (fs.existsSync(path.join(workspaceRoot, "go.mod"))) return "go test ./...";
+  if (
+    fs.existsSync(path.join(workspaceRoot, "pyproject.toml")) ||
+    fs.existsSync(path.join(workspaceRoot, "pytest.ini"))
+  ) {
+    return "pytest -q";
+  }
+  return null;
+}
+
 export class TransactionJournal {
   constructor({ workspaceRoot, dryRun = false }) {
     this.workspaceRoot = workspaceRoot;
     this.dryRun = Boolean(dryRun);
     this.snapshots = new Map(); // absPath -> { existed, buffer, text, mode }
-    this.overlay = new Map(); // absPath -> string | null (used when dryRun === true, or tracks latest text)
+    this.overlay = new Map(); // absPath -> string | null
     this.writtenBuffers = new Map(); // absPath -> Buffer last written by this journal
     this.aborted = false;
   }
@@ -351,7 +564,6 @@ export class TransactionJournal {
       const snap = this.snapshots.get(absPath);
       if (!snap) continue;
       try {
-        // Skip rollback if an external writer modified the file after our write
         if (fs.existsSync(absPath)) {
           const currentBuf = await fsp.readFile(absPath);
           if (!currentBuf.equals(writtenBuf)) {
@@ -382,6 +594,28 @@ export class TransactionJournal {
     }
     return diffs;
   }
+}
+
+function attachReadCompatibilityGetters(obj, absPath) {
+  if (obj && typeof obj === "object") {
+    if ("content" in obj && !("text" in obj)) {
+      Object.defineProperty(obj, "text", {
+        get() {
+          return this.content;
+        },
+        enumerable: false,
+        configurable: true
+      });
+    }
+    if (absPath && !("absolutePath" in obj)) {
+      Object.defineProperty(obj, "absolutePath", {
+        value: absPath,
+        enumerable: false,
+        configurable: true
+      });
+    }
+  }
+  return obj;
 }
 
 export function createBuiltinTools({
@@ -441,36 +675,47 @@ export function createBuiltinTools({
     notifyProgress(`read ${rel}`);
     activity.readFiles.add(rel);
 
-    if (ifModified && fileCache && !journal.hasVirtualFile(absPath)) {
+    let cachedRaw = null;
+    if (fileCache && !journal.hasVirtualFile(absPath)) {
       try {
         const st = await fsp.stat(absPath);
         const prev = fileCache.get(absPath);
         if (prev && prev.mtimeMs === st.mtimeMs && prev.size === st.size) {
           activity.cacheHits++;
-          return {
-            path: rel,
-            absolutePath: absPath,
-            unchanged: true,
-            totalLines: prev.totalLines,
-            sliced: false,
-            truncated: false
-          };
+          if (ifModified) {
+            return attachReadCompatibilityGetters(
+              {
+                path: rel,
+                unchanged: true,
+                totalLines: prev.totalLines,
+                sliced: false,
+                truncated: false
+              },
+              absPath
+            );
+          }
+          if (typeof prev.raw === "string") {
+            cachedRaw = prev.raw;
+          }
         }
       } catch {
         // proceed to full read
       }
     }
 
-    const raw = await journal.readUtf8(absPath);
-    activity.sandboxBytes += Buffer.byteLength(raw, "utf8");
-
+    const raw = cachedRaw !== null ? cachedRaw : await journal.readUtf8(absPath);
     const allLines = raw.split(/\r?\n/);
     const totalLines = allLines.length;
 
-    if (fileCache && !journal.hasVirtualFile(absPath)) {
+    if (cachedRaw === null && fileCache && !journal.hasVirtualFile(absPath)) {
       try {
         const st = await fsp.stat(absPath);
-        fileCache.set(absPath, { mtimeMs: st.mtimeMs, size: st.size, totalLines });
+        fileCache.set(absPath, {
+          mtimeMs: st.mtimeMs,
+          size: st.size,
+          totalLines,
+          raw: raw.length <= 262_144 ? raw : undefined
+        });
       } catch {
         // ignore stat errors
       }
@@ -497,15 +742,17 @@ export function createBuiltinTools({
       truncated = true;
     }
 
-    return {
+    activity.sandboxBytes += Buffer.byteLength(sliced ? content : raw, "utf8");
+
+    const out = {
       path: rel,
-      absolutePath: absPath,
       content,
-      text: content,
       totalLines,
+      ...(sliced ? { startLine: s, endLine: e } : {}),
       sliced,
       truncated
     };
+    return attachReadCompatibilityGetters(out, absPath);
   }
 
   async function readMany(input) {
@@ -544,6 +791,286 @@ export function createBuiltinTools({
     };
   }
 
+  async function outline(input) {
+    const opts = typeof input === "string" ? { path: input } : input || {};
+    const rawPath = opts.path ?? opts.AbsolutePath ?? opts.file_path;
+    const kindFilter = typeof opts.kind === "string" ? opts.kind.toLowerCase() : null;
+    const absPath = resolveTargetPath(rawPath, workspaceRoot, { allowOutsideWorkspace });
+    const rel = relDisplay(absPath, workspaceRoot);
+
+    emitTrace("outline", { path: rel });
+    notifyProgress(`outline ${rel}`);
+    activity.readFiles.add(rel);
+
+    const raw = await journal.readUtf8(absPath);
+    activity.sandboxBytes += Buffer.byteLength(raw, "utf8");
+    const lines = raw.split(/\r?\n/);
+    const ext = path.extname(absPath).toLowerCase();
+    const symbols = [];
+
+    if (ext === ".py") {
+      const pyPatterns = [
+        { kind: "class", re: /^([ \t]*)class\s+([A-Za-z_]\w*)/ },
+        { kind: "function", re: /^([ \t]*)(?:async\s+)?def\s+([A-Za-z_]\w*)/ }
+      ];
+      const rawSyms = [];
+      let currentClass = null;
+      let currentClassIndent = -1;
+      for (let idx = 0; idx < lines.length; idx++) {
+        const line = lines[idx];
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith("#")) continue;
+        const indent = /^[ \t]*/.exec(line)?.[0]?.length ?? 0;
+        if (currentClass && indent <= currentClassIndent) {
+          currentClass = null;
+          currentClassIndent = -1;
+        }
+        for (const p of pyPatterns) {
+          const m = p.re.exec(line);
+          if (m) {
+            const symKind = p.kind === "function" && currentClass && indent > currentClassIndent ? "method" : p.kind;
+            const sym = {
+              kind: symKind,
+              name: m[2].trim(),
+              ...(symKind === "method" && currentClass ? { container: currentClass } : {}),
+              line: idx + 1,
+              _indent: indent,
+              signature: trimmed.replace(/:$/, "").slice(0, 140)
+            };
+            if (p.kind === "class") {
+              currentClass = sym.name;
+              currentClassIndent = indent;
+            }
+            rawSyms.push(sym);
+            break;
+          }
+        }
+        if (rawSyms.length >= 400) break;
+      }
+      for (let sIdx = 0; sIdx < rawSyms.length; sIdx++) {
+        const s = rawSyms[sIdx];
+        let endLine = lines.length;
+        for (let k = s.line; k < lines.length; k++) {
+          const l = lines[k];
+          const tr = l.trim();
+          if (!tr || tr.startsWith("#")) continue;
+          const ind = /^[ \t]*/.exec(l)?.[0]?.length ?? 0;
+          if (ind <= s._indent) {
+            endLine = k;
+            break;
+          }
+        }
+        while (endLine > s.line && !lines[endLine - 1].trim()) endLine--;
+        const { _indent, ...clean } = s;
+        symbols.push({ ...clean, endLine });
+      }
+    } else if (ext === ".md" || ext === ".mdx") {
+      const rawHeadings = [];
+      for (let idx = 0; idx < lines.length; idx++) {
+        const m = /^(#{1,4})\s+(.+)$/.exec(lines[idx]);
+        if (m) {
+          rawHeadings.push({
+            kind: "heading",
+            name: m[2].trim(),
+            line: idx + 1,
+            _level: m[1].length,
+            signature: lines[idx].trim().slice(0, 140)
+          });
+        }
+      }
+      for (let i = 0; i < rawHeadings.length; i++) {
+        const h = rawHeadings[i];
+        let endLine = lines.length;
+        for (let k = i + 1; k < rawHeadings.length; k++) {
+          if (rawHeadings[k]._level <= h._level) {
+            endLine = rawHeadings[k].line - 1;
+            break;
+          }
+        }
+        const { _level, ...clean } = h;
+        symbols.push({ ...clean, endLine });
+      }
+    } else if (ext === ".go" || ext === ".rs") {
+      const patterns =
+        ext === ".go"
+          ? [
+              { kind: "type", re: /^type\s+([A-Za-z_]\w*)\s+(?:struct|interface)/, nameIdx: 1 },
+              { kind: "func", re: /^func\s+(?:\([^)]+\)\s*)?([A-Za-z_]\w*)/, nameIdx: 1 }
+            ]
+          : [
+              { kind: "struct", re: /^[ \t]*(?:pub\s+)?(?:struct|enum|trait)\s+([A-Za-z_]\w*)/, nameIdx: 1 },
+              { kind: "fn", re: /^[ \t]*(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)/, nameIdx: 1 }
+            ];
+      for (let idx = 0; idx < lines.length; idx++) {
+        const line = lines[idx];
+        const tr = line.trim();
+        if (!tr || tr.startsWith("//")) continue;
+        for (const p of patterns) {
+          const m = p.re.exec(line);
+          if (m) {
+            symbols.push({
+              kind: p.kind,
+              name: m[p.nameIdx].trim(),
+              line: idx + 1,
+              endLine: computeBraceSymbolEndLine(lines, idx),
+              signature: tr.replace(/\s*\{$/, "").slice(0, 140)
+            });
+            break;
+          }
+        }
+        if (symbols.length >= 400) break;
+      }
+    } else {
+      // JS / TS / JSX / TSX / C-like brace languages with class-method & arrow-function support
+      const topPatterns = [
+        { kind: "class", re: /^[ \t]*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)/ },
+        { kind: "interface", re: /^[ \t]*(?:export\s+)?interface\s+([A-Za-z_$][\w$]*)/ },
+        { kind: "enum", re: /^[ \t]*(?:export\s+)?(?:const\s+)?enum\s+([A-Za-z_$][\w$]*)/ },
+        { kind: "type", re: /^[ \t]*(?:export\s+)?type\s+([A-Za-z_$][\w$]*)\s*=/ },
+        { kind: "function", re: /^[ \t]*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)/ },
+        {
+          kind: "function",
+          re: /^[ \t]*(?:export\s+)?(?:const|let)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*(?::[^=]+)?=>/
+        },
+        { kind: "const", re: /^[ \t]*export\s+(?:const|let)\s+([A-Za-z_$][\w$]*)/ }
+      ];
+      const methodRe =
+        /^[ \t]+(?:(?:public|private|protected|static|readonly|override|abstract|async|get|set)\s+)*(\*?[A-Za-z_$#][\w$]*)\s*(?:<[^>]*>)?\s*\([^;]*\)\s*(?::[^{;]+)?\{/;
+
+      const braceState = { inBlockComment: false, quote: null };
+      let braceDepth = 0;
+      const activeClasses = []; // { name, depthAtEntry }
+
+      for (let idx = 0; idx < lines.length; idx++) {
+        const line = lines[idx];
+        const tr = line.trim();
+        const depthBefore = braceDepth;
+
+        if (tr && !tr.startsWith("//") && !braceState.inBlockComment && !braceState.quote) {
+          let matched = false;
+          for (const p of topPatterns) {
+            const m = p.re.exec(line);
+            if (m) {
+              const name = m[1].trim();
+              const endLine = computeBraceSymbolEndLine(lines, idx);
+              symbols.push({
+                kind: p.kind,
+                name,
+                line: idx + 1,
+                endLine,
+                signature: tr.replace(/\s*\{$/, "").slice(0, 140)
+              });
+              if (p.kind === "class") {
+                activeClasses.push({ name, depthAtEntry: depthBefore });
+              }
+              matched = true;
+              break;
+            }
+          }
+
+          if (!matched && activeClasses.length > 0) {
+            const currentCls = activeClasses[activeClasses.length - 1];
+            if (depthBefore === currentCls.depthAtEntry + 1) {
+              const mm = methodRe.exec(line);
+              if (mm) {
+                const rawMethodName = mm[1].replace(/^\*/, "").trim();
+                if (!RESERVED_METHOD_WORDS.has(rawMethodName)) {
+                  symbols.push({
+                    kind: "method",
+                    name: rawMethodName,
+                    container: currentCls.name,
+                    line: idx + 1,
+                    endLine: computeBraceSymbolEndLine(lines, idx),
+                    signature: tr.replace(/\s*\{$/, "").slice(0, 140)
+                  });
+                }
+              }
+            }
+          }
+        }
+
+        const { delta } = countLineBraces(line, braceState);
+        braceDepth = Math.max(0, braceDepth + delta);
+        while (
+          activeClasses.length > 0 &&
+          braceDepth <= activeClasses[activeClasses.length - 1].depthAtEntry
+        ) {
+          activeClasses.pop();
+        }
+        if (symbols.length >= 400) break;
+      }
+    }
+
+    const finalSymbols = kindFilter
+      ? symbols.filter((s) => s.kind.toLowerCase() === kindFilter)
+      : symbols;
+
+    return {
+      path: rel,
+      totalLines: lines.length,
+      count: finalSymbols.length,
+      symbols: finalSymbols
+    };
+  }
+
+  async function readSymbol(input, symbolArg, extraOpts) {
+    const opts =
+      typeof input === "string"
+        ? { ...(extraOpts || {}), path: input, symbol: symbolArg }
+        : input || {};
+    const rawPath = opts.path ?? opts.file_path ?? opts.AbsolutePath;
+    const querySymbol = String(opts.symbol ?? opts.name ?? symbolArg ?? "").trim();
+    if (!querySymbol) {
+      throw new Error("readSymbol requires a non-empty `symbol` name (e.g. readSymbol('src/a.ts', 'MyClass.myMethod')).");
+    }
+
+    const contextLines = Math.min(30, Math.max(0, Number(opts.contextLines ?? 1)));
+    const withLineNumbers = opts.withLineNumbers ?? true;
+    const map = await outline({ path: rawPath });
+
+    const qualified = (s) => (s.container ? `${s.container}.${s.name}` : s.name);
+    const qLower = querySymbol.toLowerCase();
+
+    const target =
+      map.symbols.find((s) => qualified(s) === querySymbol) ||
+      map.symbols.find((s) => s.name === querySymbol) ||
+      map.symbols.find((s) => qualified(s).toLowerCase() === qLower) ||
+      map.symbols.find((s) => s.name.toLowerCase() === qLower) ||
+      map.symbols.find((s) => qualified(s).toLowerCase().includes(qLower));
+
+    if (!target) {
+      const available = map.symbols
+        .slice(0, 20)
+        .map((s) => `${qualified(s)} (L${s.line})`)
+        .join(", ");
+      throw new Error(
+        `Symbol "${querySymbol}" not found in "${map.path}". Available symbols: ${
+          available || "(none detected)"
+        }`
+      );
+    }
+
+    const startLine = Math.max(1, target.line - contextLines);
+    const endLine = Math.min(map.totalLines, (target.endLine || target.line + 25) + contextLines);
+    const slice = await read({
+      path: rawPath,
+      startLine,
+      endLine,
+      withLineNumbers
+    });
+
+    const res = {
+      path: map.path,
+      symbol: qualified(target),
+      kind: target.kind,
+      startLine,
+      endLine,
+      totalLines: map.totalLines,
+      content: slice.content
+    };
+    return attachReadCompatibilityGetters(res, slice.absolutePath);
+  }
+
   async function write(input) {
     const opts = input || {};
     const rawPath = opts.path ?? opts.TargetFile ?? opts.file_path;
@@ -573,7 +1100,6 @@ export function createBuiltinTools({
 
     return {
       path: rel,
-      absolutePath: absPath,
       bytesWritten: Buffer.byteLength(strContent, "utf8"),
       dryRun
     };
@@ -611,13 +1137,12 @@ export function createBuiltinTools({
       );
     }
 
-    // Pass 2 & 3: Line-based fuzzy fallback (trailing whitespace & leading indentation normalization)
+    // Pass 2 & 3: Line-based fuzzy fallback
     const srcLines = sourceText.split(/\r?\n/);
     const needleLines = oldStr.split(/\r?\n/);
     const replLines = replacement.split(/\r?\n/);
 
     if (needleLines.length >= 1 && needleLines.some((l) => l.trim().length > 0)) {
-      // Pass 2: Ignore trailing whitespace per line
       const trimmedNeedle = needleLines.map((l) => l.trimEnd());
       const trailingMatches = [];
       for (let i = 0; i <= srcLines.length - needleLines.length; i++) {
@@ -649,7 +1174,6 @@ export function createBuiltinTools({
         };
       }
 
-      // Pass 3: Indent-insensitive block match (requires >= 2 lines or >= 18 non-space chars)
       const nonWsLen = oldStr.replace(/\s+/g, "").length;
       if (needleLines.length >= 2 || nonWsLen >= 18) {
         const { stripped: strippedNeedle } = stripCommonIndent(
@@ -727,7 +1251,6 @@ export function createBuiltinTools({
     notifyProgress(`${dryRun ? "[dryRun] " : ""}edit ${label}`);
 
     const original = await journal.readUtf8(absPath);
-    activity.sandboxBytes += Buffer.byteLength(original, "utf8");
     const { updated, replacements, matchMode } = applySingleReplacement(
       original,
       oldString,
@@ -742,7 +1265,6 @@ export function createBuiltinTools({
 
     return {
       path: label,
-      absolutePath: absPath,
       replacements,
       matchMode,
       dryRun
@@ -767,7 +1289,6 @@ export function createBuiltinTools({
     notifyProgress(`${dryRun ? "[dryRun] " : ""}multiEdit ${label} (${chunks.length} chunks)`);
 
     let working = await journal.readUtf8(absPath);
-    activity.sandboxBytes += Buffer.byteLength(working, "utf8");
     let totalReplacements = 0;
 
     for (let idx = 0; idx < chunks.length; idx++) {
@@ -792,78 +1313,153 @@ export function createBuiltinTools({
 
     return {
       path: label,
-      absolutePath: absPath,
       replacements: totalReplacements,
       dryRun
     };
   }
 
-  async function outline(input) {
-    const opts = typeof input === "string" ? { path: input } : input || {};
-    const rawPath = opts.path ?? opts.AbsolutePath ?? opts.file_path;
-    const absPath = resolveTargetPath(rawPath, workspaceRoot, { allowOutsideWorkspace });
-    const rel = relDisplay(absPath, workspaceRoot);
+  /**
+   * Declarative multi-file atomic editor: groups edits by target file, applies all chunks
+   * sequentially per file, and commits atomically with a compact summary digest.
+   */
+  async function batchEdit(input) {
+    const list = Array.isArray(input)
+      ? input
+      : Array.isArray(input?.edits)
+        ? input.edits
+        : [];
+    if (list.length === 0) {
+      throw new Error("batchEdit requires a non-empty array of `{ path, oldString, newString, replaceAll? }` edits.");
+    }
 
-    emitTrace("outline", { path: rel });
-    notifyProgress(`outline ${rel}`);
-    activity.readFiles.add(rel);
-
-    const raw = await journal.readUtf8(absPath);
-    activity.sandboxBytes += Buffer.byteLength(raw, "utf8");
-    const lines = raw.split(/\r?\n/);
-    const ext = path.extname(absPath).toLowerCase();
-    const symbols = [];
-
-    const patterns =
-      ext === ".py"
-        ? [
-            { kind: "class", re: /^([ \t]*)class\s+([A-Za-z_]\w*)/ },
-            { kind: "function", re: /^([ \t]*)(?:async\s+)?def\s+([A-Za-z_]\w*)/ }
-          ]
-        : ext === ".go"
-          ? [
-              { kind: "type", re: /^type\s+([A-Za-z_]\w*)\s+(?:struct|interface)/, nameIdx: 1 },
-              { kind: "func", re: /^func\s+(?:\([^)]+\)\s*)?([A-Za-z_]\w*)/, nameIdx: 1 }
-            ]
-          : ext === ".rs"
-            ? [
-                { kind: "struct", re: /^[ \t]*(?:pub\s+)?(?:struct|enum|trait)\s+([A-Za-z_]\w*)/, nameIdx: 1 },
-                { kind: "fn", re: /^[ \t]*(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)/, nameIdx: 1 }
-              ]
-            : ext === ".md" || ext === ".mdx"
-              ? [{ kind: "heading", re: /^(#{1,4})\s+(.+)$/, nameIdx: 2 }]
-              : [
-                  { kind: "class", re: /^[ \t]*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)/, nameIdx: 1 },
-                  { kind: "interface", re: /^[ \t]*(?:export\s+)?interface\s+([A-Za-z_$][\w$]*)/, nameIdx: 1 },
-                  { kind: "type", re: /^[ \t]*(?:export\s+)?type\s+([A-Za-z_$][\w$]*)\s*=/, nameIdx: 1 },
-                  { kind: "function", re: /^[ \t]*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)/, nameIdx: 1 },
-                  { kind: "const", re: /^[ \t]*export\s+(?:const|let)\s+([A-Za-z_$][\w$]*)/, nameIdx: 1 }
-                ];
-
-    for (let idx = 0; idx < lines.length; idx++) {
-      const line = lines[idx];
-      if (!line.trim() || line.trim().startsWith("//")) continue;
-      for (const p of patterns) {
-        const m = p.re.exec(line);
-        if (m) {
-          const name = m[p.nameIdx ?? 2] || m[1];
-          symbols.push({
-            kind: p.kind,
-            name: name.trim(),
-            line: idx + 1,
-            signature: line.trim().replace(/\s*\{$/, "").slice(0, 140)
-          });
-          break;
-        }
+    const byFile = new Map();
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i] || {};
+      const rawPath = item.path ?? item.TargetFile ?? item.file_path;
+      const absPath = resolveTargetPath(rawPath, workspaceRoot, {
+        allowOutsideWorkspace,
+        mustStayInside: true
+      });
+      if (!byFile.has(absPath)) byFile.set(absPath, []);
+      if (Array.isArray(item.edits)) {
+        byFile.get(absPath).push(...item.edits);
+      } else {
+        byFile.get(absPath).push(item);
       }
-      if (symbols.length >= 400) break;
+    }
+
+    emitTrace("batchEdit", { files: byFile.size, edits: list.length });
+    notifyProgress(`${dryRun ? "[dryRun] " : ""}batchEdit (${byFile.size} files)`);
+
+    const summaryFiles = [];
+    let totalReplacements = 0;
+
+    for (const [absPath, fileEdits] of byFile.entries()) {
+      const label = relDisplay(absPath, workspaceRoot);
+      let working = await journal.readUtf8(absPath);
+      let fileReplacements = 0;
+      const modes = new Set();
+
+      for (let idx = 0; idx < fileEdits.length; idx++) {
+        const ch = fileEdits[idx] || {};
+        const oldString = ch.oldString ?? ch.TargetContent ?? ch.old_string;
+        const newString = ch.newString ?? ch.ReplacementContent ?? ch.new_string ?? "";
+        const replaceAll = Boolean(ch.replaceAll ?? ch.AllowMultiple ?? ch.replace_all ?? false);
+        const res = applySingleReplacement(
+          working,
+          oldString,
+          newString,
+          replaceAll,
+          `${label} (edit #${idx + 1})`
+        );
+        working = res.updated;
+        fileReplacements += res.replacements;
+        modes.add(res.matchMode);
+      }
+
+      await journal.writeUtf8(absPath, working);
+      activity.editedFiles.add(label);
+      if (fileCache) fileCache.delete(absPath);
+      totalReplacements += fileReplacements;
+      summaryFiles.push({
+        path: label,
+        replacements: fileReplacements,
+        matchMode: modes.size === 1 ? [...modes][0] : [...modes].join("+")
+      });
     }
 
     return {
-      path: rel,
-      totalLines: lines.length,
-      count: symbols.length,
-      symbols
+      filesEdited: summaryFiles.length,
+      totalReplacements,
+      files: summaryFiles,
+      dryRun
+    };
+  }
+
+  async function checkSyntax(input) {
+    let targetAbsPaths = [];
+    if (!input) {
+      const touched = new Set([
+        ...journal.snapshots.keys(),
+        ...journal.overlay.keys()
+      ]);
+      targetAbsPaths = [...touched];
+    } else {
+      const rawArr = Array.isArray(input)
+        ? input
+        : typeof input === "string"
+          ? [input]
+          : Array.isArray(input?.paths)
+            ? input.paths
+            : input?.path
+              ? [input.path]
+              : [];
+      targetAbsPaths = rawArr.map((p) =>
+        resolveTargetPath(p, workspaceRoot, { allowOutsideWorkspace })
+      );
+    }
+
+    const errors = [];
+    let checkedCount = 0;
+
+    for (const absPath of targetAbsPaths) {
+      const ext = path.extname(absPath).toLowerCase();
+      if (![".json", ".js", ".mjs", ".cjs", ".ts"].includes(ext)) continue;
+      let src;
+      try {
+        src = await journal.readUtf8(absPath);
+      } catch {
+        continue;
+      }
+      checkedCount++;
+      const rel = relDisplay(absPath, workspaceRoot);
+
+      try {
+        if (ext === ".json") {
+          JSON.parse(src);
+        } else {
+          const jsSource = ext === ".ts" ? stripTypeScript(src) : src;
+          // Transform ES module syntax lightly so vm.Script validates body syntax cleanly
+          const normalized = jsSource
+            .replace(/^\s*import\s+[\s\S]*?from\s+["'`][^"'`]+["'`]\s*;?/gm, "")
+            .replace(/^\s*import\s+["'`][^"'`]+["'`]\s*;?/gm, "")
+            .replace(/^\s*export\s+default\s+/gm, "")
+            .replace(/^\s*export\s+(?=(?:async\s+)?(?:function|class|const|let|var)\b)/gm, "")
+            .replace(/^\s*export\s*\{[^}]*\}(?:\s*from\s*["'`][^"'`]+["'`])?\s*;?/gm, "");
+          new vm.Script(`(async function() {\n${normalized}\n})`, { filename: rel });
+        }
+      } catch (err) {
+        errors.push({
+          path: rel,
+          message: (err?.message || String(err)).slice(0, 240)
+        });
+      }
+    }
+
+    return {
+      ok: errors.length === 0,
+      checkedCount,
+      errors
     };
   }
 
@@ -957,7 +1553,6 @@ export function createBuiltinTools({
 
     await walk(absDir, 1);
 
-    // Include newly staged virtual files in dryRun mode
     if (dryRun) {
       for (const [vAbs, vVal] of journal.overlay.entries()) {
         if (vVal === null) continue;
@@ -988,16 +1583,23 @@ export function createBuiltinTools({
     const isRegex = Boolean(opts.isRegex ?? opts.IsRegex ?? true);
     const caseInsensitive = Boolean(opts.caseInsensitive ?? opts.CaseInsensitive ?? false);
     const includes = opts.includes ?? opts.Includes;
+    const filesOnly = Boolean(opts.filesOnly ?? false);
+    const contextLines = Math.min(10, Math.max(0, Number(opts.contextLines ?? 0)));
     const maxResults = Math.min(1000, Number(opts.maxResults ?? 200));
 
     const absTarget = resolveTargetPath(rawPath, workspaceRoot, { allowOutsideWorkspace });
     const relTarget = relDisplay(absTarget, workspaceRoot);
-    emitTrace("grep", { query, path: relTarget });
+    emitTrace("grep", {
+      query,
+      path: relTarget,
+      ...(filesOnly ? { filesOnly: true } : {}),
+      ...(contextLines > 0 ? { contextLines } : {})
+    });
     notifyProgress(`grep "${previewValue(query, 32)}" in ${relTarget}`);
     activity.searches.push(`grep:${previewValue(query, 28)}`);
 
-    // Use fast ripgrep (`rg`) when not running against unsaved virtual dryRun overlays
-    if (!dryRun || journal.overlay.size === 0) {
+    // Fast ripgrep path when not reading virtual dryRun overlays and no per-match context array is needed
+    if ((!dryRun || journal.overlay.size === 0) && contextLines === 0) {
       const rgRes = await tryRipgrep({
         query,
         absTarget,
@@ -1005,6 +1607,7 @@ export function createBuiltinTools({
         isRegex,
         caseInsensitive,
         includes,
+        filesOnly,
         maxResults,
         onBytes: (n) => {
           activity.sandboxBytes += n;
@@ -1025,10 +1628,12 @@ export function createBuiltinTools({
         : null;
 
     const matches = [];
+    const matchedFiles = [];
     const visitedAbs = new Set();
 
     async function searchFile(filePath) {
-      if (matches.length >= maxResults) return;
+      const limitReached = filesOnly ? matchedFiles.length >= maxResults : matches.length >= maxResults;
+      if (limitReached) return;
       visitedAbs.add(filePath);
       let textContent;
       if (journal.hasVirtualFile(filePath)) {
@@ -1044,25 +1649,40 @@ export function createBuiltinTools({
         for (let i = 0; i < probeLen; i++) {
           if (buf[i] === 0) return;
         }
-        activity.sandboxBytes += buf.length;
         textContent = buf.toString("utf8");
       }
+      activity.sandboxBytes += Buffer.byteLength(textContent, "utf8");
       const lines = textContent.split(/\r?\n/);
       const relFile = relDisplay(filePath, workspaceRoot).replace(/\\/g, "/");
       for (let idx = 0; idx < lines.length; idx++) {
         if (regex.test(lines[idx])) {
-          matches.push({
+          if (filesOnly) {
+            matchedFiles.push(relFile);
+            return;
+          }
+          const entry = {
             file: relFile,
             line: idx + 1,
             text: lines[idx].slice(0, 400)
-          });
+          };
+          if (contextLines > 0) {
+            const cFrom = Math.max(0, idx - contextLines);
+            const cTo = Math.min(lines.length - 1, idx + contextLines);
+            const ctx = [];
+            for (let k = cFrom; k <= cTo; k++) {
+              ctx.push(`${k + 1}: ${lines[k].slice(0, 240)}`);
+            }
+            entry.context = ctx.join("\n");
+          }
+          matches.push(entry);
           if (matches.length >= maxResults) break;
         }
       }
     }
 
     async function walk(curr) {
-      if (matches.length >= maxResults) return;
+      const limitReached = filesOnly ? matchedFiles.length >= maxResults : matches.length >= maxResults;
+      if (limitReached) return;
       let dirents;
       try {
         dirents = await fsp.readdir(curr, { withFileTypes: true });
@@ -1071,7 +1691,8 @@ export function createBuiltinTools({
       }
       dirents.sort((a, b) => a.name.localeCompare(b.name));
       for (const d of dirents) {
-        if (matches.length >= maxResults) break;
+        const capped = filesOnly ? matchedFiles.length >= maxResults : matches.length >= maxResults;
+        if (capped) break;
         if (d.isDirectory()) {
           if (!DEFAULT_IGNORED_DIRS.has(d.name)) {
             await walk(path.join(curr, d.name));
@@ -1104,6 +1725,14 @@ export function createBuiltinTools({
           await searchFile(vAbs);
         }
       }
+    }
+
+    if (filesOnly) {
+      return {
+        files: matchedFiles,
+        count: matchedFiles.length,
+        truncated: matchedFiles.length >= maxResults
+      };
     }
 
     return {
@@ -1182,7 +1811,7 @@ export function createBuiltinTools({
       emitTrace("git.diff", { path: o.path, staged: o.staged || undefined });
       notifyProgress(`git diff${o.path ? " " + o.path : ""}`);
       const res = await runGitArgs(args);
-      const sliced = utf8SafeSlice(res.stdout, 128_000);
+      const sliced = utf8HeadTailSlice(res.stdout, 64_000, 0.4);
       return { ok: res.ok, diff: sliced.text, truncated: sliced.truncated };
     },
 
@@ -1306,6 +1935,74 @@ export function createBuiltinTools({
     });
   }
 
+  /**
+   * Token-hygienic test / typecheck / linter runner:
+   * - On success (`ok: true`), strips passing test spam and returns a 1-line summary.
+   * - On failure (`ok: false`), extracts structured `{ file, line, message }` diagnostics + tail lines.
+   */
+  async function check(input = {}) {
+    const opts = typeof input === "string" ? { command: input } : input || {};
+    const command = opts.command ?? detectDefaultCheckCommand(workspaceRoot);
+    if (!command) {
+      throw new Error(
+        "check() could not auto-detect a test/check command in this workspace. Pass an explicit command, e.g. check('npm test')."
+      );
+    }
+    const tailLinesCount = Math.min(80, Math.max(8, Number(opts.tailLines ?? 25)));
+    const t0 = Date.now();
+    const res = await shell({
+      command,
+      cwd: opts.cwd,
+      timeoutMs: opts.timeoutMs ?? 60_000,
+      env: opts.env
+    });
+    const durationMs = Date.now() - t0;
+
+    if (res.skippedInDryRun) {
+      return {
+        ok: true,
+        skippedInDryRun: true,
+        command,
+        summary: "[dryRun] Check command skipped."
+      };
+    }
+
+    const combined = [res.stdout.trim(), res.stderr.trim()].filter(Boolean).join("\n");
+    const nonEmptyLines = combined.split(/\r?\n/).filter((l) => l.trim().length > 0);
+
+    if (res.ok) {
+      const summaryLine =
+        nonEmptyLines
+          .slice()
+          .reverse()
+          .find((l) => /(?:pass|passed|ok|built|success|checked|\d+\s+tests?)/i.test(l)) ||
+        nonEmptyLines[nonEmptyLines.length - 1] ||
+        "ok";
+      return {
+        ok: true,
+        exitCode: 0,
+        command,
+        durationMs,
+        totalLines: nonEmptyLines.length,
+        summary: summaryLine.trim().slice(0, 200)
+      };
+    }
+
+    const diagnostics = parseDiagnosticsFromOutput(combined);
+    const tail = nonEmptyLines.slice(-tailLinesCount).join("\n");
+    const slicedTail = utf8HeadTailSlice(tail, 2000, 0.25);
+
+    return {
+      ok: false,
+      exitCode: res.exitCode,
+      timedOut: res.timedOut,
+      command,
+      durationMs,
+      diagnostics,
+      tail: slicedTail.text
+    };
+  }
+
   async function fetchTool(input) {
     const opts = typeof input === "string" ? { url: input } : input || {};
     const url = opts.url ?? opts.Url;
@@ -1324,7 +2021,7 @@ export function createBuiltinTools({
       const res = await globalThis.fetch(url, {
         method,
         headers: {
-          "User-Agent": "Antigravity-CodeMode/1.4",
+          "User-Agent": "Antigravity-CodeMode/2.0",
           ...(opts.headers || {})
         },
         body:
@@ -1344,14 +2041,25 @@ export function createBuiltinTools({
       } catch {
         // non-JSON response
       }
-      return {
+      const out = {
         status: res.status,
         ok: res.ok,
         headers: Object.fromEntries(res.headers.entries()),
-        text: sliced.text,
-        json,
         truncated: sliced.truncated
       };
+      if (json !== null) {
+        out.json = json;
+        Object.defineProperty(out, "text", {
+          get() {
+            return sliced.text;
+          },
+          enumerable: false,
+          configurable: true
+        });
+      } else {
+        out.text = sliced.text;
+      }
+      return out;
     } finally {
       clearTimeout(timer);
     }
@@ -1360,14 +2068,18 @@ export function createBuiltinTools({
   const canonical = {
     read,
     readMany,
+    readSymbol,
     write,
     edit,
     multiEdit,
+    batchEdit,
+    checkSyntax,
     outline,
     list,
     glob,
     grep,
     shell,
+    check,
     bash: shell,
     fetch: fetchTool,
     gitStatus: git.status,
@@ -1375,7 +2087,6 @@ export function createBuiltinTools({
     gitLog: git.log
   };
 
-  // Antigravity native & Claude Code aliases for zero-friction compatibility
   const aliases = {
     view_file: read,
     write_to_file: write,
@@ -1416,11 +2127,14 @@ function tryRipgrep({
   isRegex,
   caseInsensitive,
   includes,
+  filesOnly = false,
   maxResults,
   onBytes
 }) {
   return new Promise((resolve) => {
-    const args = ["--line-number", "--no-heading", "--color", "never", "--max-columns", "400"];
+    const args = filesOnly
+      ? ["--files-with-matches", "--color", "never"]
+      : ["--line-number", "--with-filename", "--no-heading", "--color", "never", "--max-columns", "400"];
     if (!isRegex) args.push("--fixed-strings");
     if (caseInsensitive) args.push("--ignore-case");
     if (typeof includes === "string" && includes.trim()) {
@@ -1459,6 +2173,22 @@ function tryRipgrep({
       if (typeof onBytes === "function") {
         onBytes(Buffer.byteLength(out, "utf8"));
       }
+      if (filesOnly) {
+        const files = [];
+        if (code === 0 && out) {
+          for (const line of out.split(/\r?\n/)) {
+            if (!line.trim()) continue;
+            files.push(relDisplay(path.resolve(line.trim()), workspaceRoot).replace(/\\/g, "/"));
+            if (files.length >= maxResults) break;
+          }
+        }
+        resolve({
+          files,
+          count: files.length,
+          truncated: files.length >= maxResults
+        });
+        return;
+      }
       const matches = [];
       if (code === 0 && out) {
         const lines = out.split(/\r?\n/);
@@ -1486,34 +2216,65 @@ function tryRipgrep({
 
 export const BUILTIN_CATALOG = [
   {
+    path: "tools.outline",
+    namespace: "builtin",
+    description:
+      "Extract structural symbols (classes, class methods, functions, arrow functions, interfaces, headings) with exact `line` and `endLine` boundaries.",
+    signature:
+      "outline(input: string | { path: string; kind?: string }): Promise<{ path: string; totalLines: number; count: number; symbols: Array<{ kind: string; name: string; container?: string; line: number; endLine: number; signature: string }> }>"
+  },
+  {
+    path: "tools.readSymbol",
+    namespace: "builtin",
+    description:
+      "Read only a specific function, class, or `Class.method` body by symbol name (line-numbered, zero whole-file dump).",
+    signature:
+      "readSymbol(pathOrOpts: string | { path: string; symbol: string; contextLines?: number; withLineNumbers?: boolean }, symbol?: string, opts?: { contextLines?: number; withLineNumbers?: boolean }): Promise<{ path: string; symbol: string; kind: string; startLine: number; endLine: number; content: string }>"
+  },
+  {
     path: "tools.read",
     namespace: "builtin",
     description:
-      "Read a UTF-8 file or line range (optional `withLineNumbers: true` and `ifModified: true` mtime cache).",
+      "Read a UTF-8 file or line range (supports 2-arg `read(path, opts)`, `withLineNumbers: true`, and `ifModified: true` mtime cache).",
     signature:
       "read(input: string | { path: string; startLine?: number; endLine?: number; withLineNumbers?: boolean; ifModified?: boolean }): Promise<{ path: string; content?: string; unchanged?: boolean; totalLines: number; truncated: boolean }>"
   },
   {
     path: "tools.readMany",
     namespace: "builtin",
-    description: "Read multiple files concurrently in batches.",
+    description: "Read multiple files or slices concurrently in batches.",
     signature:
       "readMany(input: string[] | { paths: string[]; withLineNumbers?: boolean; ifModified?: boolean }): Promise<{ files: Array<{ path: string; content?: string; totalLines?: number; error?: string }>; count: number }>"
   },
   {
-    path: "tools.outline",
+    path: "tools.grep",
     namespace: "builtin",
     description:
-      "Extract structural symbol definitions (classes, functions, interfaces, headings) with line numbers without loading an external LSP.",
+      "Search file contents by regex or literal string (`filesOnly: true` for compact file lists; `contextLines` for surrounding lines without a second read).",
     signature:
-      "outline(input: string | { path: string }): Promise<{ path: string; totalLines: number; count: number; symbols: Array<{ kind: string; name: string; line: number; signature: string }> }>"
+      "grep(input: string | { query: string; path?: string; isRegex?: boolean; caseInsensitive?: boolean; includes?: string; filesOnly?: boolean; contextLines?: number; maxResults?: number }): Promise<{ matches?: Array<{ file: string; line: number; text: string; context?: string }>; files?: string[]; count: number; truncated: boolean }>"
   },
   {
-    path: "tools.write",
+    path: "tools.glob",
     namespace: "builtin",
-    description: "Atomically create or overwrite a file in the workspace (transactional).",
+    description: "Find files matching a glob pattern inside the workspace.",
     signature:
-      "write(input: { path: string; content: string; overwrite?: boolean }): Promise<{ path: string; bytesWritten: number; dryRun: boolean }>"
+      "glob(input: string | { pattern: string; path?: string; excludes?: string[]; extensions?: string[]; maxResults?: number }): Promise<{ matches: string[]; count: number; truncated: boolean }>"
+  },
+  {
+    path: "tools.list",
+    namespace: "builtin",
+    description: "List directory contents (shallow or recursive).",
+    signature:
+      "list(input?: string | { path?: string; recursive?: boolean; maxDepth?: number }): Promise<{ path: string; entries: Array<{ name: string; path: string; type: string }> }>"
+  },
+  {
+    path: "tools.batchEdit",
+    namespace: "builtin",
+    description:
+      "Apply atomic fuzzy-aware edits across multiple files in one call and return a compact replacement summary.",
+    signature:
+      "batchEdit(edits: Array<{ path: string; oldString: string; newString: string; replaceAll?: boolean }> | { edits: Array<{ path: string; oldString: string; newString: string; replaceAll?: boolean }> }): Promise<{ filesEdited: number; totalReplacements: number; files: Array<{ path: string; replacements: number; matchMode: string }>; dryRun: boolean }>"
   },
   {
     path: "tools.edit",
@@ -1531,25 +2292,26 @@ export const BUILTIN_CATALOG = [
       "multiEdit(input: { path: string; edits: Array<{ oldString: string; newString: string; replaceAll?: boolean }> }): Promise<{ path: string; replacements: number; dryRun: boolean }>"
   },
   {
-    path: "tools.list",
+    path: "tools.write",
     namespace: "builtin",
-    description: "List directory contents (shallow or recursive).",
+    description: "Atomically create or overwrite a file in the workspace (transactional).",
     signature:
-      "list(input?: string | { path?: string; recursive?: boolean; maxDepth?: number }): Promise<{ path: string; entries: Array<{ name: string; path: string; type: string }> }>"
+      "write(input: { path: string; content: string; overwrite?: boolean }): Promise<{ path: string; bytesWritten: number; dryRun: boolean }>"
   },
   {
-    path: "tools.glob",
+    path: "tools.check",
     namespace: "builtin",
-    description: "Find files matching a glob pattern inside the workspace.",
+    description:
+      "Run tests, typechecks, or linters with passing-noise stripping on success and structured `{ file, line, message }` diagnostics + tail on failure.",
     signature:
-      "glob(input: string | { pattern: string; path?: string; excludes?: string[]; extensions?: string[]; maxResults?: number }): Promise<{ matches: string[]; count: number; truncated: boolean }>"
+      "check(input?: string | { command?: string; cwd?: string; timeoutMs?: number; tailLines?: number }): Promise<{ ok: boolean; exitCode?: number; command: string; summary?: string; diagnostics?: Array<{ file?: string; line?: number; message: string }>; tail?: string }>"
   },
   {
-    path: "tools.grep",
+    path: "tools.checkSyntax",
     namespace: "builtin",
-    description: "Search file contents by regex or literal string (ripgrep accelerated).",
+    description: "Fast in-memory syntax validator for modified or specified `.json`, `.js`, `.mjs`, `.cjs`, and `.ts` files.",
     signature:
-      "grep(input: string | { query: string; path?: string; isRegex?: boolean; caseInsensitive?: boolean; includes?: string; maxResults?: number }): Promise<{ matches: Array<{ file: string; line: number; text: string }>; count: number; truncated: boolean }>"
+      "checkSyntax(paths?: string | string[] | { paths: string[] }): Promise<{ ok: boolean; checkedCount: number; errors: Array<{ path: string; message: string }> }>"
   },
   {
     path: "git",
@@ -1561,15 +2323,15 @@ export const BUILTIN_CATALOG = [
   {
     path: "tools.shell",
     namespace: "builtin",
-    description: "Execute a shell command inside the workspace.",
+    description: "Execute a shell command inside the workspace (strips ANSI/OSC codes by default).",
     signature:
-      "shell(input: string | { command: string; cwd?: string; timeoutMs?: number; env?: Record<string, string>; allowInDryRun?: boolean }): Promise<{ ok: boolean; exitCode: number; timedOut: boolean; stdout: string; stderr: string }>"
+      "shell(input: string | { command: string; cwd?: string; timeoutMs?: number; env?: Record<string, string>; rawAnsi?: boolean }): Promise<{ ok: boolean; exitCode: number; timedOut: boolean; stdout: string; stderr: string }>"
   },
   {
     path: "tools.fetch",
     namespace: "builtin",
-    description: "Perform an HTTP/HTTPS request and return status, headers, text, and parsed JSON.",
+    description: "Perform an HTTP/HTTPS request and return status, headers, and parsed JSON or text (zero 2x duplication).",
     signature:
-      "fetch(input: string | { url: string; method?: string; headers?: Record<string, string>; body?: unknown; maxBytes?: number }): Promise<{ status: number; ok: boolean; text: string; json: unknown; truncated: boolean }>"
+      "fetch(input: string | { url: string; method?: string; headers?: Record<string, string>; body?: unknown; maxBytes?: number }): Promise<{ status: number; ok: boolean; json?: unknown; text: string; truncated: boolean }>"
   }
 ];
