@@ -16,6 +16,38 @@ function logPass(name) {
   console.log(`  [PASS] ${name}`);
 }
 
+async function stopChild(child) {
+  if (!child || child.exitCode !== null) return;
+  const closed = new Promise((resolve) => {
+    child.once("close", resolve);
+    child.once("exit", resolve);
+  });
+  try {
+    child.stdin?.end();
+  } catch {}
+  try {
+    child.kill("SIGTERM");
+  } catch {}
+  await Promise.race([closed, new Promise((r) => setTimeout(r, 1500))]);
+  if (child.exitCode === null) {
+    try {
+      child.kill("SIGKILL");
+    } catch {}
+    await Promise.race([closed, new Promise((r) => setTimeout(r, 500))]);
+  }
+}
+
+function rmTempDir(dir) {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  } catch (err) {
+    if (process.platform === "win32" && (err?.code === "EBUSY" || err?.code === "EPERM")) {
+      return;
+    }
+    throw err;
+  }
+}
+
 async function testManifestAndStructure() {
   const manifestPath = path.join(pluginRoot, "plugin.json");
   assert.ok(fs.existsSync(manifestPath), "plugin.json must exist");
@@ -136,8 +168,8 @@ async function testSandboxIsolationAndTypeScript() {
 
     logPass("VM sandbox isolation (realm/eval/process lock) + TypeScript support + session state");
   } finally {
-    fs.rmSync(tmpWs, { recursive: true, force: true });
-    fs.rmSync(tmpData, { recursive: true, force: true });
+    rmTempDir(tmpWs);
+    rmTempDir(tmpData);
   }
 }
 
@@ -193,7 +225,7 @@ async function testMultiFileBatchRefactor() {
 
     logPass("Single-call multi-file refactor (shell + write + multiEdit + grep + glob + trace)");
   } finally {
-    fs.rmSync(tmpWs, { recursive: true, force: true });
+    rmTempDir(tmpWs);
   }
 }
 
@@ -332,8 +364,8 @@ async function testUpstreamMcpBridgeAndStdioServer() {
 
     logPass("End-to-end stdio MCP server (slimmed 4-tool schema, compact index, zero-dup MCP structured payload)");
   } finally {
-    child.kill("SIGTERM");
-    fs.rmSync(tmpWs, { recursive: true, force: true });
+    await stopChild(child);
+    rmTempDir(tmpWs);
   }
 }
 
@@ -403,7 +435,7 @@ async function testHooksLifecycleContracts() {
 
     logPass("Lifecycle hooks contract (strict PreToolUse deny, smart PostToolUse/PreInvocation streak hint)");
   } finally {
-    fs.rmSync(tmpWs, { recursive: true, force: true });
+    rmTempDir(tmpWs);
   }
 }
 
@@ -524,8 +556,8 @@ async function testWorktreeCwdAndReadonlySubagentRelaxation() {
 
     logPass("Swarm/subagent Git worktree auto-cwd overwrite + read-only subagent strict relaxation");
   } finally {
-    fs.rmSync(mainRepo, { recursive: true, force: true });
-    fs.rmSync(worktreeDir, { recursive: true, force: true });
+    rmTempDir(mainRepo);
+    rmTempDir(worktreeDir);
   }
 }
 
@@ -640,10 +672,10 @@ async function testSeamlessSerenaMultiProjectSwitching() {
     else process.env.USERPROFILE = prevUserProfile;
     if (prevEnv === undefined) delete process.env.CODEMODE_MCP_CONFIG;
     else process.env.CODEMODE_MCP_CONFIG = prevEnv;
-    fs.rmSync(fakeHome, { recursive: true, force: true });
-    fs.rmSync(projA, { recursive: true, force: true });
-    fs.rmSync(projB, { recursive: true, force: true });
-    fs.rmSync(cfgDir, { recursive: true, force: true });
+    rmTempDir(fakeHome);
+    rmTempDir(projA);
+    rmTempDir(projB);
+    rmTempDir(cfgDir);
   }
 }
 
@@ -755,12 +787,12 @@ async function testDesktopTitleAutoAnnotationAndProgressStreaming() {
       assert.ok(progressEvents.length >= 2, "Expected streaming progress notifications");
       assert.ok(progressEvents.some((p) => p.progressToken === "desk-tok-1" && /edit app\.ts/.test(p.message)));
     } finally {
-      child.kill("SIGTERM");
+      await stopChild(child);
     }
 
     logPass("Desktop UI clarity (auto title/files inference for v2 primitives + live progress + banner)");
   } finally {
-    fs.rmSync(tmpWs, { recursive: true, force: true });
+    rmTempDir(tmpWs);
   }
 }
 
@@ -864,7 +896,7 @@ async function testHybridModeFastPathAndGating() {
 
     logPass("Hybrid zero-denial mode (native fast-path allowed without wasted denial turns)");
   } finally {
-    fs.rmSync(tmpWs, { recursive: true, force: true });
+    rmTempDir(tmpWs);
   }
 }
 
@@ -928,7 +960,7 @@ async function testAtomicRollbackSyntaxGuardAndDryRunOverlay() {
 
     logPass("Atomic rollback + verifySyntax auto-rollback guard + zero-disk dryRun diff preview");
   } finally {
-    fs.rmSync(tmpWs, { recursive: true, force: true });
+    rmTempDir(tmpWs);
   }
 }
 
@@ -984,7 +1016,7 @@ async function testFuzzyEditAndNearMissDiagnostics() {
 
     logPass("3-stage fuzzy indentation edit + near-miss line hints on edit mismatch");
   } finally {
-    fs.rmSync(tmpWs, { recursive: true, force: true });
+    rmTempDir(tmpWs);
   }
 }
 
@@ -1032,8 +1064,8 @@ async function testDeclarativeV2PrimitivesAndZeroDupSerialization() {
           { path: "modB.ts", oldString: "1.5.0", newString: "2.0.0" }
         ]);
         const secondReadCached = await read({ path: "modA.ts", ifModified: true });
-        const passCheck = await check("node -e 'console.log(\\"PASS suite 1\\"); console.log(\\"12 tests passed\\")'");
-        const failCheck = await check("node -e 'console.error(\\"src/modA.ts:4:5: error TS2322: Type mismatch\\"); process.exit(1)'");
+        const passCheck = await check('node -e "console.log(\\'PASS suite 1\\'); console.log(\\'12 tests passed\\')"');
+        const failCheck = await check('node -e "console.error(\\'src/modA.ts:4:5: error TS2322: Type mismatch\\'); process.exit(1)"');
         const st = await git.status();
         return {
           symbols: sym.symbols.map((s) => (s.container ? s.container + "." + s.name : s.name) + ":" + s.line + "-" + s.endLine),
@@ -1073,8 +1105,8 @@ async function testDeclarativeV2PrimitivesAndZeroDupSerialization() {
 
     logPass("v2.0 primitives (class-method outline + endLine, readSymbol, grep filesOnly/contextLines, batchEdit, check, zero-dup getters)");
   } finally {
-    fs.rmSync(tmpWs, { recursive: true, force: true });
-    fs.rmSync(tmpData, { recursive: true, force: true });
+    rmTempDir(tmpWs);
+    rmTempDir(tmpData);
   }
 }
 
@@ -1142,8 +1174,8 @@ async function testUtf8HeadTailElisionTraceCompressionAndCli() {
 
     logPass("UTF-8 safe Cyrillic head+tail elision + trace ×N compression + scoped state + CLI doctor/stats");
   } finally {
-    fs.rmSync(tmpWs, { recursive: true, force: true });
-    fs.rmSync(tmpData, { recursive: true, force: true });
+    rmTempDir(tmpWs);
+    rmTempDir(tmpData);
   }
 }
 
@@ -1331,12 +1363,12 @@ async function testRunnerConsolidationAndLegacyAliasCompatibility() {
       assert.equal(parsedCfg.activeConfig.hybridEditBudget, 2);
       assert.equal(parsedCfg.activeConfig.maxOutputBytes, 6000);
     } finally {
-      child.kill();
+      await stopChild(child);
     }
 
     logPass("Consolidated inspect/execute schema + legacy alias backward compatibility + configure budgets");
   } finally {
-    fs.rmSync(tmpWs, { recursive: true, force: true });
+    rmTempDir(tmpWs);
   }
 }
 
@@ -1455,8 +1487,8 @@ rl.on("line", (line) => {
 
     logPass("Token optimizations (4.8KB cap, <2KB rules, ANSI strip, zero-dup Serena JSON response)");
   } finally {
-    fs.rmSync(tmpWs, { recursive: true, force: true });
-    fs.rmSync(tmpData, { recursive: true, force: true });
+    rmTempDir(tmpWs);
+    rmTempDir(tmpData);
   }
 }
 

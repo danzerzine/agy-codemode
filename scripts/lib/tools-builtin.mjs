@@ -1944,15 +1944,19 @@ export function createBuiltinTools({
       };
       delete childEnv.BASH_ENV;
       delete childEnv.ENV;
-      const child = spawn(
-        isWin ? "cmd.exe" : "bash",
-        isWin ? ["/d", "/s", "/c", command] : ["--noprofile", "--norc", "-c", command],
-        {
-          cwd,
-          env: childEnv,
-          stdio: ["ignore", "pipe", "pipe"]
-        }
-      );
+      const child = isWin
+        ? spawn(process.env.comspec || "cmd.exe", ["/d", "/s", "/c", `"${command}"`], {
+            cwd,
+            env: childEnv,
+            stdio: ["ignore", "pipe", "pipe"],
+            windowsVerbatimArguments: true,
+            windowsHide: true
+          })
+        : spawn("bash", ["--noprofile", "--norc", "-c", command], {
+            cwd,
+            env: childEnv,
+            stdio: ["ignore", "pipe", "pipe"]
+          });
 
       const maxCapture = 256_000;
       let stdout = "";
