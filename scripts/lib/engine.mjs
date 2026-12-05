@@ -19,12 +19,21 @@ const GUEST_BOOTSTRAP_SOURCE = `
 
   function hydrateReadLike(obj) {
     if (obj && typeof obj === "object") {
-      if ("content" in obj && !("text" in obj)) {
-        Object.defineProperty(obj, "text", {
-          get() { return this.content; },
-          enumerable: false,
-          configurable: true
-        });
+      if ("content" in obj) {
+        if (!("text" in obj)) {
+          Object.defineProperty(obj, "text", {
+            get() { return this.content; },
+            enumerable: false,
+            configurable: true
+          });
+        }
+        if (!("lines" in obj)) {
+          Object.defineProperty(obj, "lines", {
+            get() { return typeof this.content === "string" ? this.content.split(String.fromCharCode(10)) : []; },
+            enumerable: false,
+            configurable: true
+          });
+        }
       }
       if (Array.isArray(obj.files)) {
         for (let i = 0; i < obj.files.length; i++) {
@@ -33,6 +42,56 @@ const GUEST_BOOTSTRAP_SOURCE = `
       }
     }
     return obj;
+  }
+
+  function hydrateGlobLike(val) {
+    if (val && typeof val === "object" && !Array.isArray(val) && Array.isArray(val.matches)) {
+      const arr = [...val.matches];
+      Object.defineProperty(arr, "matches", {
+        get() { return this; },
+        enumerable: false,
+        configurable: true
+      });
+      Object.defineProperty(arr, "files", {
+        get() { return this; },
+        enumerable: false,
+        configurable: true
+      });
+      Object.defineProperty(arr, "count", {
+        value: Number.isFinite(val.count) ? val.count : arr.length,
+        enumerable: false,
+        configurable: true
+      });
+      Object.defineProperty(arr, "truncated", {
+        value: Boolean(val.truncated),
+        enumerable: false,
+        configurable: true
+      });
+      return arr;
+    }
+    return val;
+  }
+
+  function hydrateGrepLike(val) {
+    if (val && typeof val === "object" && Array.isArray(val.matches) && !("files" in val)) {
+      Object.defineProperty(val, "files", {
+        get() {
+          const out = [];
+          const seen = new Set();
+          for (const m of this.matches) {
+            const p = typeof m === "string" ? m : m?.path;
+            if (p && !seen.has(p)) {
+              seen.add(p);
+              out.push(p);
+            }
+          }
+          return out;
+        },
+        enumerable: false,
+        configurable: true
+      });
+    }
+    return val;
   }
 
   function hydrateMcpLike(obj) {
@@ -53,8 +112,14 @@ const GUEST_BOOTSTRAP_SOURCE = `
       throw new Error(res.__cmError);
     }
     const val = res.value;
-    if (name === "read" || name === "readMany" || name === "readSymbol" || name === "view_file" || name === "Read") {
+    if (name === "read" || name === "readFile" || name === "readMany" || name === "readSymbol" || name === "view_file" || name === "Read") {
       return hydrateReadLike(val);
+    }
+    if (name === "glob" || name === "findFiles" || name === "find_by_name" || name === "Glob") {
+      return hydrateGlobLike(val);
+    }
+    if (name === "grep" || name === "searchFiles" || name === "grep_search" || name === "Grep") {
+      return hydrateGrepLike(val);
     }
     if ((name === "fetch" || name === "read_url_content" || name === "WebFetch") && val && "json" in val && !("text" in val)) {
       Object.defineProperty(val, "text", {
@@ -182,17 +247,23 @@ const GUEST_BOOTSTRAP_SOURCE = `
     git,
     console: guestConsole,
     read: tools.read,
+    readFile: tools.read,
     readMany: tools.readMany,
     readSymbol: tools.readSymbol,
     outline: tools.outline,
     write: tools.write,
+    writeFile: tools.write,
     edit: tools.edit,
+    editFile: tools.edit,
     multiEdit: tools.multiEdit,
     batchEdit: tools.batchEdit,
     checkSyntax: tools.checkSyntax,
     list: tools.list,
+    listDir: tools.list,
     glob: tools.glob,
+    findFiles: tools.glob,
     grep: tools.grep,
+    searchFiles: tools.grep,
     shell: tools.shell,
     check: tools.check,
     bash: tools.shell,
@@ -657,13 +728,28 @@ export class CodeModeEngine {
       "edit",
       "multiEdit",
       "batchEdit",
-      "shell",
       "fetch"
     ]);
+    const stripSafeCd = (cmd) => {
+      let s = String(cmd || "").trim();
+      const cdMatch = /^cd\s+([A-Za-z0-9._\/\-]+)\s*&&\s*(.+)$/.exec(s);
+      if (cdMatch) {
+        if (/(?:^|\/)\.\.(?:\/|$)/.test(cdMatch[1])) return null;
+        s = cdMatch[2].trim();
+      }
+      if (!s || /[;&|><`$]/.test(s)) return null;
+      return s;
+    };
     const isSafeInspectCheckCmd = (cmd) => {
-      const s = String(cmd || "").trim();
-      if (!s || /[;&|><`$]/.test(s)) return false;
-      return /^(?:pytest|python3?\s+-m\s+(?:unittest|pytest)|npm\s+(?:test|run\s+(?:lint|test|typecheck|check))|ruff\s+(?:check|format\s+--check)|just\s+(?:lint|test|check)|tsc\s+--noEmit|go\s+test|cargo\s+(?:test|check)|node\s+(?:--test|tests\/))(?:s|$)/.test(s);
+      const s = stripSafeCd(cmd);
+      if (!s) return false;
+      return /^(?:pytest|python3?\s+-m\s+(?:unittest|pytest)|npm\s+(?:test|run\s+(?:lint|test|typecheck|check))|bun\s+test|vitest|jest|ruff\s+(?:check|format\s+--check)|just\s+(?:lint|test|check)|tsc\s+--noEmit|go\s+(?:test|vet)|golangci-lint|cargo\s+(?:test|check|clippy)|mypy|flake8|eslint|node\s+(?:--test|tests\/))(?:\s|$)/.test(s);
+    };
+    const isSafeInspectShellCmd = (cmd) => {
+      const s = stripSafeCd(cmd);
+      if (!s) return false;
+      if (/^git\s+(?:status|diff|log|show|rev-parse|branch)(?:\s|$)/.test(s)) return true;
+      return isSafeInspectCheckCmd(cmd);
     };
     const pendingHostCalls = new Set();
 
@@ -694,6 +780,14 @@ export class CodeModeEngine {
               if (!isSafeInspectCheckCmd(cmdStr)) {
                 throw new Error(
                   `check() in inspect() only allows single read-only test/lint commands (pytest, unittest, ruff, npm test, tsc --noEmit, etc.). Use execute() for arbitrary commands.`
+                );
+              }
+            }
+            if (readOnly && target === "shell") {
+              const cmdStr = typeof args === "string" ? args : args?.command;
+              if (!isSafeInspectShellCmd(cmdStr)) {
+                throw new Error(
+                  `Tool "shell" only allows read-only git/test commands in inspect(). Use execute() for arbitrary shell commands.`
                 );
               }
             }

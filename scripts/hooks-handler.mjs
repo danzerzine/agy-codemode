@@ -406,61 +406,9 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
       }
     }
 
-    // 2. Hybrid mode: fast-path budgets per turn for simple reads, edits, and single commands
-    if (config.mode === "hybrid" && isWrappedTool(toolName, config.strictBlockMcp, serverName)) {
-      if (tracker.mcpUnavailableSubagent) {
-        emitJson({ decision: "allow" });
-      }
-      const isReadOnlyTool = READ_ONLY_BUILTIN_TOOLS.has(toolName);
-      if (isReadOnlyTool) {
-        if (hasExplicitReadOnlySubagentMarker(payload)) {
-          tracker.mcpUnavailableSubagent = true;
-          writeTracker(convId, tracker);
-          emitJson({ decision: "allow" });
-        }
-        if (!tracker.hasUsedCodemode && tracker.strictReadDenials >= 1) {
-          tracker.mcpUnavailableSubagent = true;
-          writeTracker(convId, tracker);
-          emitJson({ decision: "allow" });
-        }
-        const budget = Number(config.hybridReadBudget ?? 3);
-        if ((tracker.hybridReadsUsed || 0) < budget) {
-          tracker.hybridReadsUsed = (tracker.hybridReadsUsed || 0) + 1;
-          writeTracker(convId, tracker);
-          emitJson({ decision: "allow" });
-        }
-        if (!tracker.hasUsedCodemode) {
-          tracker.strictReadDenials = (tracker.strictReadDenials || 0) + 1;
-          writeTracker(convId, tracker);
-        }
-      }
-
-      if (toolName === "run_command") {
-        const shellBudget = Number(config.hybridShellBudget ?? 1);
-        if ((tracker.hybridShellsUsed || 0) < shellBudget) {
-          tracker.hybridShellsUsed = (tracker.hybridShellsUsed || 0) + 1;
-          writeTracker(convId, tracker);
-          emitJson({ decision: "allow" });
-        }
-      }
-
-      if (toolName !== "run_command" && MUTATING_BUILTIN_TOOLS.has(toolName)) {
-        const editBudget = Number(config.hybridEditBudget ?? 2);
-        if ((tracker.hybridEditsUsed || 0) < editBudget) {
-          tracker.hybridEditsUsed = (tracker.hybridEditsUsed || 0) + 1;
-          writeTracker(convId, tracker);
-          emitJson({ decision: "allow" });
-        }
-      }
-
-      const suggested = suggestSemanticTool(toolName);
-      emitJson({
-        decision: "deny",
-        reason:
-          suggested === "inspect"
-            ? `[CodeMode hybrid] Batch additional lookups inside \`codemode_runtime\` -> \`inspect({ title: "<goal>", code })\` using \`outline()\`, \`readSymbol()\`, \`grep({ filesOnly: true })\`, and \`Promise.all([...])\`. `
-            : `[CodeMode hybrid] Use \`codemode_runtime\` -> \`execute({ title: "<goal>", code })\` for multi-file edits (\`batchEdit\`), noisy tests (\`check\`), or MCP chains so intermediate output stays out of context.`
-      });
+    // 2. Hybrid mode: zero-denial fast-path (guidance via AGENTS.md + pre-invocation streak nudge, never waste turns on denials)
+    if (config.mode === "hybrid") {
+      emitJson({ decision: "allow" });
     }
 
     // 3. Strict mode enforcement with automatic relaxation for read-only / MCP-less subagents
@@ -509,8 +457,8 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
     const rawToolArgs = payload?.toolCall?.args || {};
     const { serverName, effectiveToolName: toolName } = unwrapCallMcpTool(rawToolName, rawToolArgs);
 
-    // Fast exit without disk IO when neither CodeMode nor smart-mode streak tracking applies
-    if (!isCodemodeOwnTool(toolName) && config.mode !== "smart") {
+    // Fast exit without disk IO when neither CodeMode nor smart/hybrid streak tracking applies
+    if (!isCodemodeOwnTool(toolName) && config.mode !== "smart" && config.mode !== "hybrid") {
       emitJson({});
     }
 
@@ -530,7 +478,7 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
       tracker.hybridShellsUsed = 0;
       tracker.streak = 0;
       writeTracker(convId, tracker);
-    } else if (config.mode === "smart" && isWrappedTool(toolName, true, serverName)) {
+    } else if ((config.mode === "smart" || config.mode === "hybrid") && isWrappedTool(toolName, true, serverName)) {
       tracker.streak = (tracker.streak || 0) + 1;
       writeTracker(convId, tracker);
     }
@@ -575,8 +523,8 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
       });
     }
 
-    if (config.mode === "smart") {
-      const threshold = Number(config.streakThreshold || 2);
+    if (config.mode === "smart" || config.mode === "hybrid") {
+      const threshold = config.mode === "hybrid" ? Math.max(3, Number(config.streakThreshold || 2)) : Number(config.streakThreshold || 2);
       if (
         tracker.streak >= threshold &&
         (tracker.hintsSent || 0) < 3 &&

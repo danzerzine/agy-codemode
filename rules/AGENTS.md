@@ -1,11 +1,17 @@
-# CodeMode Policy (v2.1, Right-Tool-First)
+# CodeMode Policy (v2.3, 2-Turn Compression)
 
-Use **native tools** where they are faster and cheaper, and **\`codemode_runtime\`** where JS batching/filtering genuinely saves tokens:
-- **Native tools (\`hybrid\` fast-path)**: 1–3 quick \`read_file\` calls, creating new files (\`write_file\`), 1–2 local \`edit_file\` calls, and a single short \`run_command\`.
-- **\`inspect\` (read-only)**: multi-file repo search & filtering (\`grep\`, \`outline\`, \`readSymbol\`, \`readMany\`, \`Promise.all\`), \`git.*\`, safe read-only \`check(cmd)\`, and read-only \`mcp.serena.*\`.
-- **\`execute\`**: 3+ file refactors (\`batchEdit\`), noisy test/build runners (\`check\`), and multi-step \`mcp.*\` chains. Keep scripts focused—do not pack unrelated phases into fragile 20 KB scripts.
+Use `call_mcp_tool` with `ServerName: "codemode_runtime"`, `ToolName: "inspect"` or `"execute"`, `Arguments: { title, code }`.
+**Do NOT read `mcp/codemode_runtime/*.json` schema files** — the full contract is below:
 
-Rules:
-1. **Symbol-first, filter in JS**: never return raw dumps; use \`outline(path)\`, \`readSymbol(path, "Class.method")\`, \`grep(q, { filesOnly: true })\`, and \`check(cmd)\` (collapses passing logs and extracts failure diagnostics).
-2. **\`hybrid\` budgets per turn**: 3 direct reads, 2 direct edits, 1 direct \`run_command\`, plus unlimited new-file \`write_file\`. Larger batches route through \`inspect\` / \`execute\`.
-3. **Worktrees & 1x quota**: \`cwd\`, \`title\`, and \`files\` auto-inject via hook when omitted; keep \`enable_mcp_tools: true\` and never create \`.agents/agents/*\`.
+1. **Turn 1 — `inspect`**: Batch `glob`/`grep` + targeted `read(p, {startLine, endLine})`/`outline`/`readSymbol` for ALL needed source & test files via `Promise.all` in **one** call. Return < 8 KB so output stays inline.
+2. **Turn 2 — `execute`**: Batch ALL edits (`batchEdit`/`edit`) **and** verification (`check("<test cmd>")`) in **one** call.
+
+Avoid mixing extra `read_file`/`edit_file`/`run_command` turns when `inspect`/`execute` can finish the phase in one shot. Use native tools only for a single trivial lookup/edit or new-file `write_file`.
+
+Quick API:
+- `read(p, {startLine, endLine}) -> {content, lines}` (alias `readFile`)
+- `glob(pat, {path}) -> string[]` (alias `findFiles`)
+- `grep(q, {path, filesOnly}) -> {matches, files}` (alias `searchFiles`)
+- `git.status()` / `git.diff()` / `git.log()`
+- `batchEdit([{path, oldString, newString}])` / `edit(p, old, new)`
+- `check(cmd) -> {ok, summary, tail, diagnostics}`

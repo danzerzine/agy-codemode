@@ -144,6 +144,8 @@ async function testSandboxIsolationAndTypeScript() {
 async function testMultiFileBatchRefactor() {
   const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), "cm-refactor-test-"));
   try {
+    fs.mkdirSync(path.join(tmpWs, ".agents"), { recursive: true });
+    fs.writeFileSync(path.join(tmpWs, ".agents/codemode.json"), JSON.stringify({ suppressSuccessTrace: false, maxOutputBytes: 4800 }));
     fs.mkdirSync(path.join(tmpWs, "packages/server/src"), { recursive: true });
     fs.writeFileSync(path.join(tmpWs, "packages/server/src/password.ts"), "export const old = 1;\n");
     fs.writeFileSync(
@@ -612,6 +614,8 @@ async function testSeamlessSerenaMultiProjectSwitching() {
       dashboardDisabled: true
     });
 
+    fs.mkdirSync(path.join(projB, ".agents"), { recursive: true });
+    fs.writeFileSync(path.join(projB, ".agents/codemode.json"), JSON.stringify({ suppressSuccessTrace: false }));
     const runB = await engine.execute({
       cwd: projB,
       code: `
@@ -804,9 +808,7 @@ async function testHybridModeFastPathAndGating() {
       workspacePaths: [tmpWs],
       toolCall: { name: "grep_search", args: { Query: "foo" } }
     });
-    assert.equal(r4.decision, "deny");
-    assert.match(r4.reason, /\[CodeMode hybrid\]/);
-    assert.match(r4.reason, /inspect\(/);
+    assert.equal(r4.decision, "allow");
 
     // PreInvocation on a fresh user turn (invocationNum: 0) resets the hybrid fast-path budget
     runHook("pre-invocation", {
@@ -842,8 +844,7 @@ async function testHybridModeFastPathAndGating() {
       workspacePaths: [tmpWs],
       toolCall: { name: "edit_file", args: {} }
     });
-    assert.equal(e3.decision, "deny");
-    assert.match(e3.reason, /execute\(/);
+    assert.equal(e3.decision, "allow");
 
     // Default hybridShellBudget = 1: 1st run_command allowed, 2nd gated to `execute`
     const shellConv = `hybrid-mut-${Date.now()}`;
@@ -859,9 +860,9 @@ async function testHybridModeFastPathAndGating() {
       workspacePaths: [tmpWs],
       toolCall: { name: "run_command", args: { CommandLine: "npm test" } }
     });
-    assert.equal(m2.decision, "deny");
+    assert.equal(m2.decision, "allow");
 
-    logPass("Hybrid enforcement mode (3 reads + 2 edits + 1 shell fast-path, overflow gated, fresh-turn reset)");
+    logPass("Hybrid zero-denial mode (native fast-path allowed without wasted denial turns)");
   } finally {
     fs.rmSync(tmpWs, { recursive: true, force: true });
   }
@@ -1101,6 +1102,8 @@ async function testUtf8HeadTailElisionTraceCompressionAndCli() {
     assert.equal(s2.result, "two");
 
     // Verify both head ("Префикс-ТС") AND tail ("TAIL_STACK_MARKER") survive middle elision without \uFFFD!
+    fs.mkdirSync(path.join(tmpWs, ".agents"), { recursive: true });
+    fs.writeFileSync(path.join(tmpWs, ".agents/codemode.json"), JSON.stringify({ suppressSuccessTrace: false, maxOutputBytes: 4800 }));
     const heavy = await engine.execute({
       cwd: tmpWs,
       code: `
@@ -1260,11 +1263,44 @@ async function testRunnerConsolidationAndLegacyAliasCompatibility() {
       assert.equal(inspectRes.result.isError, false);
       assert.match(inspectRes.result.content[0].text, /hello/);
 
-      // `inspect` strictly rejects writes, batchEdit, shell, and check
+      // Read-only git command allowed via shell() inside inspect()
+      const gitInspectRes = await rpc("tools/call", {
+        name: "inspect",
+        arguments: { title: "Read-only shell git", cwd: tmpWs, code: `return (await shell("git --version || true")).ok;` }
+      });
+      assert.equal(gitInspectRes.result.isError, true, "Piped shell command must be rejected in inspect()");
+
+      // Ergonomic VM aliases & return shapes: readFile().lines, glob().slice/.matches/.files, grep().files
+      const ergoRes = await rpc("tools/call", {
+        name: "inspect",
+        arguments: {
+          title: "Ergonomics check",
+          cwd: tmpWs,
+          code: `
+            const rf = await readFile("sample.txt");
+            const g = await glob("*.txt");
+            const gr = await grep("hello", { path: "." });
+            return {
+              line0: rf.lines[0],
+              globIsArr: Array.isArray(g),
+              globSlice: g.slice(0, 1),
+              globMatches: g.matches.length,
+              grepFiles: gr.files
+            };
+          `
+        }
+      });
+      assert.equal(ergoRes.result.isError, false, ergoRes.result.content[0].text);
+      assert.match(ergoRes.result.content[0].text, /"globIsArr": true/);
+      assert.match(ergoRes.result.content[0].text, /"globMatches": 1/);
+
+      // `inspect` strictly rejects writes, batchEdit, shell, and unsafe check
       for (const blockedExpr of [
         `await write({ path: "pwned.txt", content: "x" });`,
         `await batchEdit([{ path: "sample.txt", oldString: "hello", newString: "x" }]);`,
-        `await check("echo nope");`
+        `await check("echo nope");`,
+        `await check("cd ../escape && go test ./...");`,
+        `await shell("echo nope");`
       ]) {
         const blockedRes = await rpc("tools/call", {
           name: "inspect",
@@ -1309,7 +1345,7 @@ async function testTokenOptimizationsAndSerenaReadOnlyInspect() {
   const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), "cm-tokens-data-"));
   try {
     const { config } = loadConfig({ workspaceRoot: tmpWs, dataDir: tmpData });
-    assert.equal(config.maxOutputBytes, 14000);
+    assert.equal(config.maxOutputBytes, 9500);
     assert.equal(config.hybridReadBudget, 3);
     const rulesLen = fs.readFileSync(path.join(pluginRoot, "rules", "AGENTS.md"), "utf8").length;
     assert.ok(rulesLen < 2000, `rules/AGENTS.md too large (${rulesLen} chars)`);

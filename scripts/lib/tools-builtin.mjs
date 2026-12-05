@@ -56,6 +56,27 @@ function previewValue(val, maxLen = 56) {
   return flat.length > maxLen ? flat.slice(0, maxLen - 1) + "…" : flat;
 }
 
+function pickPath(opts, fallback = undefined) {
+  const o = opts || {};
+  const val =
+    o.path ??
+    o.file ??
+    o.filePath ??
+    o.filename ??
+    o.AbsolutePath ??
+    o.TargetFile ??
+    o.file_path ??
+    o.dir ??
+    o.directory ??
+    o.DirectoryPath ??
+    o.SearchDirectory ??
+    o.SearchPath;
+  if (typeof val === "string" && val.trim().length > 0) {
+    return val;
+  }
+  return fallback;
+}
+
 function resolveTargetPath(
   rawPath,
   workspaceRoot,
@@ -658,7 +679,7 @@ export function createBuiltinTools({
 
   async function read(input) {
     const opts = typeof input === "string" ? { path: input } : input || {};
-    const rawPath = opts.path ?? opts.AbsolutePath ?? opts.file_path ?? opts.TargetFile;
+    const rawPath = pickPath(opts);
     const absPath = resolveTargetPath(rawPath, workspaceRoot, { allowOutsideWorkspace });
     const rel = relDisplay(absPath, workspaceRoot);
     const startLine = opts.startLine ?? opts.StartLine ?? opts.offset;
@@ -793,7 +814,7 @@ export function createBuiltinTools({
 
   async function outline(input) {
     const opts = typeof input === "string" ? { path: input } : input || {};
-    const rawPath = opts.path ?? opts.AbsolutePath ?? opts.file_path;
+    const rawPath = pickPath(opts);
     const kindFilter = typeof opts.kind === "string" ? opts.kind.toLowerCase() : null;
     const absPath = resolveTargetPath(rawPath, workspaceRoot, { allowOutsideWorkspace });
     const rel = relDisplay(absPath, workspaceRoot);
@@ -1018,7 +1039,7 @@ export function createBuiltinTools({
       typeof input === "string"
         ? { ...(extraOpts || {}), path: input, symbol: symbolArg }
         : input || {};
-    const rawPath = opts.path ?? opts.file_path ?? opts.AbsolutePath;
+    const rawPath = pickPath(opts);
     const querySymbol = String(opts.symbol ?? opts.name ?? symbolArg ?? "").trim();
     if (!querySymbol) {
       throw new Error("readSymbol requires a non-empty `symbol` name (e.g. readSymbol('src/a.ts', 'MyClass.myMethod')).");
@@ -1073,7 +1094,7 @@ export function createBuiltinTools({
 
   async function write(input) {
     const opts = input || {};
-    const rawPath = opts.path ?? opts.TargetFile ?? opts.file_path;
+    const rawPath = pickPath(opts);
     const content = opts.content ?? opts.CodeContent ?? "";
     const overwrite = opts.overwrite ?? opts.Overwrite ?? true;
     const absPath = resolveTargetPath(rawPath, workspaceRoot, {
@@ -1251,7 +1272,7 @@ export function createBuiltinTools({
 
   async function edit(input) {
     const opts = input || {};
-    const rawPath = opts.path ?? opts.TargetFile ?? opts.file_path;
+    const rawPath = pickPath(opts);
     const { oldString, newString, replaceAll } = normalizeEditChunk(opts);
 
     const absPath = resolveTargetPath(rawPath, workspaceRoot, {
@@ -1286,7 +1307,7 @@ export function createBuiltinTools({
 
   async function multiEdit(input) {
     const opts = input || {};
-    const rawPath = opts.path ?? opts.TargetFile ?? opts.file_path;
+    const rawPath = pickPath(opts);
     const chunks = opts.edits ?? opts.ReplacementChunks ?? [];
     if (!Array.isArray(chunks) || chunks.length === 0) {
       throw new Error("multiEdit requires a non-empty `edits` array.");
@@ -1345,7 +1366,7 @@ export function createBuiltinTools({
     const byFile = new Map();
     for (let i = 0; i < list.length; i++) {
       const item = list[i] || {};
-      const rawPath = item.path ?? item.TargetFile ?? item.file_path;
+      const rawPath = pickPath(item);
       const absPath = resolveTargetPath(rawPath, workspaceRoot, {
         allowOutsideWorkspace,
         mustStayInside: true
@@ -1500,7 +1521,7 @@ export function createBuiltinTools({
 
   async function list(input = {}) {
     const opts = typeof input === "string" ? { path: input } : input || {};
-    const rawPath = opts.path ?? opts.DirectoryPath ?? ".";
+    const rawPath = pickPath(opts, ".");
     const recursive = Boolean(opts.recursive ?? false);
     const maxDepth = Number(opts.maxDepth ?? (recursive ? 4 : 1));
     const absDir = resolveTargetPath(rawPath, workspaceRoot, { allowOutsideWorkspace });
@@ -1536,7 +1557,7 @@ export function createBuiltinTools({
   async function glob(input) {
     const opts = typeof input === "string" ? { pattern: input } : input || {};
     const pattern = opts.pattern ?? opts.Pattern ?? "**/*";
-    const rawDir = opts.path ?? opts.SearchDirectory ?? ".";
+    const rawDir = pickPath(opts, ".");
     const maxResults = Math.min(2000, Number(opts.maxResults ?? 500));
     const maxDepth = Number(opts.maxDepth ?? opts.MaxDepth ?? 16);
     const excludes = Array.isArray(opts.excludes ?? opts.Excludes)
@@ -1614,7 +1635,7 @@ export function createBuiltinTools({
     if (!query || typeof query !== "string") {
       throw new Error("grep requires a non-empty `query` string.");
     }
-    const rawPath = opts.path ?? opts.SearchPath ?? ".";
+    const rawPath = pickPath(opts, ".");
     const isRegex = Boolean(opts.isRegex ?? opts.IsRegex ?? true);
     const caseInsensitive = Boolean(opts.caseInsensitive ?? opts.CaseInsensitive ?? false);
     const includes = opts.includes ?? opts.Includes;

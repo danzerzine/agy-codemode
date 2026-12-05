@@ -77,14 +77,14 @@ const TOOLS_SPEC = [
     name: "inspect",
     annotations: { title: "CodeMode Inspect", readOnlyHint: true, openWorldHint: false },
     description:
-      "Read-only JS/TS batch (<1 KB return). APIs: `read(p,opts)->{content}`, `readMany(paths)->{files}`, `readSymbol(p,sym)->{content}`, `outline(p)->{symbols}`, `grep(q,opts)->{matches}`, `glob(pat)`, `list(p)`, `git.status()/diff()/log()`, `check(cmd)` (read-only tests/lint), read-only `mcp.*`.",
+      "Read-only JS/TS batch (<1 KB return). APIs: `read(p,opts)->{content,lines}`, `readMany(paths)->{files}`, `readSymbol(p,sym)->{content}`, `outline(p)->{symbols}`, `grep(q,opts)->{matches,files}`, `glob(pat)->string[]`, `list(p)`, `git.status()/diff()/log()`, `check(cmd)`, read-only `mcp.*`.",
     inputSchema: INSPECT_INPUT_SCHEMA
   },
   {
     name: "execute",
     annotations: { title: "CodeMode Execute", readOnlyHint: false, openWorldHint: true },
     description:
-      "JS/TS batch runner for multi-file edits, builds, and MCP chains. APIs: `batchEdit([{path,oldString,newString}])` (aliases `target`/`replacement`, preflight-validated), `edit(p,old,new)`, `multiEdit({path,edits})`, `write(p,content)`, `check(cmd)`, `shell(cmd)`, `git.*`, `mcp.*`. Opt-in `atomic:true`.",
+      "JS/TS batch runner for edits + tests in 1 turn. APIs: `batchEdit([{path,oldString,newString}])`, `edit(p,old,new)`, `multiEdit({path,edits})`, `write(p,content)`, `check(cmd)`, `shell(cmd)`, `git.*`, `mcp.*`. Opt-in `atomic:true`.",
     inputSchema: EXECUTE_INPUT_SCHEMA
   },
   {
@@ -139,7 +139,7 @@ const TOOLS_SPEC = [
         scope: { type: "string", enum: ["workspace", "global"] },
         hybridReadBudget: { type: "integer", description: "Direct reads/turn (0..10, default 3)." },
         hybridEditBudget: { type: "integer", description: "Direct edits/turn (0..10, default 2)." },
-        maxOutputBytes: { type: "integer", description: "Output cap bytes (default 14000)." },
+        maxOutputBytes: { type: "integer", description: "Output cap bytes (default 9500)." },
         timeoutMs: { type: "integer", description: "Timeout ms (1000..300000)." },
         maxToolCalls: { type: "integer", description: "Max calls/script (1..2000)." },
         allowOutsideWorkspace: { type: "boolean" },
