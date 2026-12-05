@@ -6,18 +6,19 @@ export const VALID_MODES = new Set(["hybrid", "strict", "smart", "off"]);
 
 export const DEFAULT_CONFIG = Object.freeze({
   mode: "hybrid", // "hybrid" | "strict" | "smart" | "off"
-  hybridReadBudget: 2, // 2 fast single-file/dir reads allowed per turn before routing chains to inspect()
-  hybridEditBudget: 1, // 1 fast single-file edit/write allowed per turn before routing multi-edits to execute()
+  hybridReadBudget: 3, // 3 fast single-file/dir reads allowed per turn before routing chains to inspect()
+  hybridEditBudget: 2, // 2 fast single-file edits allowed per turn before routing multi-edits to execute()
+  hybridShellBudget: 1, // 1 fast direct run_command allowed per turn before routing chains to execute()
   timeoutMs: 60_000,
   maxToolCalls: 200,
-  maxOutputBytes: 4800,
+  maxOutputBytes: 14_000,
   maxStateBytes: 1_048_576,
   allowOutsideWorkspace: false,
   strictBlockMcp: true,
   streakThreshold: 2,
   compactOutput: true,
   suppressSuccessTrace: false,
-  atomicTransactions: true,
+  atomicTransactions: false,
   enableFileCache: true,
   mcpIdleTimeoutMs: 300_000,
   autoAnnotateDesktopTitle: true

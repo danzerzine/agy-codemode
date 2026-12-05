@@ -77,14 +77,14 @@ const TOOLS_SPEC = [
     name: "inspect",
     annotations: { title: "CodeMode Inspect", readOnlyHint: true, openWorldHint: false },
     description:
-      "Read-only JS/TS batch: `outline` (with `endLine` & class methods), `readSymbol`, `read`, `readMany`, `grep` (`filesOnly`, `contextLines`), `glob`, `list`, `git.*`, and read-only MCP/Serena tools. Filter/project in JS so output stays <1 KB.",
+      "Read-only JS/TS batch (<1 KB return). APIs: `read(p,opts)->{content}`, `readMany(paths)->{files}`, `readSymbol(p,sym)->{content}`, `outline(p)->{symbols}`, `grep(q,opts)->{matches}`, `glob(pat)`, `list(p)`, `git.status()/diff()/log()`, `check(cmd)` (read-only tests/lint), read-only `mcp.*`.",
     inputSchema: INSPECT_INPUT_SCHEMA
   },
   {
     name: "execute",
     annotations: { title: "CodeMode Execute", readOnlyHint: false, openWorldHint: true },
     description:
-      "Transactional single-turn JS/TS pipeline: combine `outline`/`readSymbol`/`grep` + `batchEdit`/`edit`/`multiEdit`/`write` + `check('npm test')`/`shell` + `git.*` + `mcp.*` in ONE call (atomic rollback on throw, `dryRun` diffs, `verifySyntax`).",
+      "JS/TS batch runner for multi-file edits, builds, and MCP chains. APIs: `batchEdit([{path,oldString,newString}])` (aliases `target`/`replacement`, preflight-validated), `edit(p,old,new)`, `multiEdit({path,edits})`, `write(p,content)`, `check(cmd)`, `shell(cmd)`, `git.*`, `mcp.*`. Opt-in `atomic:true`.",
     inputSchema: EXECUTE_INPUT_SCHEMA
   },
   {
@@ -131,73 +131,25 @@ const TOOLS_SPEC = [
       readOnlyHint: false,
       openWorldHint: false
     },
-    description:
-      "Inspect or update CodeMode settings (`mode`: `hybrid`, `strict`, `smart`, `off`; budgets; output cap), reset `state`, or read token-savings telemetry.",
+    description: "Read/update CodeMode config, reset state, or get telemetry.",
     inputSchema: {
       type: "object",
       properties: {
-        mode: {
-          type: "string",
-          enum: ["hybrid", "smart", "strict", "off"],
-          description: "Enforcement mode (`hybrid`, `strict`, `smart`, `off`)."
-        },
-        scope: {
-          type: "string",
-          enum: ["workspace", "global"],
-          description: "Config target (`workspace` -> `.agents/codemode.json`, `global` -> `~/.gemini/config/codemode.json`)."
-        },
-        hybridReadBudget: {
-          type: "integer",
-          description: "Direct read-only calls permitted per turn in `hybrid` mode (0..10, default 1)."
-        },
-        hybridEditBudget: {
-          type: "integer",
-          description: "Direct single-file edits permitted per turn in `hybrid` mode (0..10, default 1)."
-        },
-        maxOutputBytes: {
-          type: "integer",
-          description: "UTF-8 output budget in bytes (1024..4194304, default 4800)."
-        },
-        timeoutMs: {
-          type: "integer",
-          description: "Default execution timeout in ms (1000..300000)."
-        },
-        maxToolCalls: {
-          type: "integer",
-          description: "Max nested tool calls per script (1..2000)."
-        },
-        allowOutsideWorkspace: {
-          type: "boolean",
-          description: "Allow write/edit/shell outside workspace root."
-        },
-        atomicTransactions: {
-          type: "boolean",
-          description: "Auto-rollback modified files when script throws."
-        },
-        compactOutput: {
-          type: "boolean",
-          description: "Compact serialization and `×N` trace compression."
-        },
-        suppressSuccessTrace: {
-          type: "boolean",
-          description: "Omit `> tool` trace lines when a run succeeds with 0 errors."
-        },
-        stats: {
-          type: "boolean",
-          description: "Include cumulative context/token savings telemetry."
-        },
-        resetStats: {
-          type: "boolean",
-          description: "Reset telemetry counters."
-        },
-        resetState: {
-          type: "boolean",
-          description: "Clear persistent session `state`."
-        },
-        cwd: {
-          type: "string",
-          description: "Optional workspace root path."
-        }
+        mode: { type: "string", enum: ["hybrid", "smart", "strict", "off"] },
+        scope: { type: "string", enum: ["workspace", "global"] },
+        hybridReadBudget: { type: "integer", description: "Direct reads/turn (0..10, default 3)." },
+        hybridEditBudget: { type: "integer", description: "Direct edits/turn (0..10, default 2)." },
+        maxOutputBytes: { type: "integer", description: "Output cap bytes (default 14000)." },
+        timeoutMs: { type: "integer", description: "Timeout ms (1000..300000)." },
+        maxToolCalls: { type: "integer", description: "Max calls/script (1..2000)." },
+        allowOutsideWorkspace: { type: "boolean" },
+        atomicTransactions: { type: "boolean", description: "Rollback all files on throw (default false)." },
+        compactOutput: { type: "boolean" },
+        suppressSuccessTrace: { type: "boolean" },
+        stats: { type: "boolean" },
+        resetStats: { type: "boolean" },
+        resetState: { type: "boolean" },
+        cwd: { type: "string" }
       },
       additionalProperties: false
     }

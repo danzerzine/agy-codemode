@@ -777,7 +777,7 @@ async function testHybridModeFastPathAndGating() {
   };
 
   try {
-    // hybridReadBudget = 2: 1st & 2nd reads allowed, 3rd read routed to `inspect`
+    // hybridReadBudget = 3: 1st..3rd reads allowed, 4th read routed to `inspect`
     const r1 = runHook("pre-tool", {
       conversationId: convId,
       workspacePaths: [tmpWs],
@@ -795,11 +795,18 @@ async function testHybridModeFastPathAndGating() {
     const r3 = runHook("pre-tool", {
       conversationId: convId,
       workspacePaths: [tmpWs],
+      toolCall: { name: "read_file", args: { Path: "c.ts" } }
+    });
+    assert.equal(r3.decision, "allow");
+
+    const r4 = runHook("pre-tool", {
+      conversationId: convId,
+      workspacePaths: [tmpWs],
       toolCall: { name: "grep_search", args: { Query: "foo" } }
     });
-    assert.equal(r3.decision, "deny");
-    assert.match(r3.reason, /\[CodeMode hybrid\]/);
-    assert.match(r3.reason, /inspect\(/);
+    assert.equal(r4.decision, "deny");
+    assert.match(r4.reason, /\[CodeMode hybrid\]/);
+    assert.match(r4.reason, /inspect\(/);
 
     // PreInvocation on a fresh user turn (invocationNum: 0) resets the hybrid fast-path budget
     runHook("pre-invocation", {
@@ -810,11 +817,11 @@ async function testHybridModeFastPathAndGating() {
     const rAfterReset = runHook("pre-tool", {
       conversationId: convId,
       workspacePaths: [tmpWs],
-      toolCall: { name: "view_file", args: { AbsolutePath: "c.ts" } }
+      toolCall: { name: "view_file", args: { AbsolutePath: "d.ts" } }
     });
     assert.equal(rAfterReset.decision, "allow");
 
-    // Default hybridEditBudget = 1: 1st single-file edit allowed, 2nd edit gated to `execute`
+    // Default hybridEditBudget = 2: 1st & 2nd edits allowed, 3rd edit gated to `execute`
     const editConv = `hybrid-edit-${Date.now()}`;
     const e1 = runHook("pre-tool", {
       conversationId: editConv,
@@ -828,18 +835,33 @@ async function testHybridModeFastPathAndGating() {
       workspacePaths: [tmpWs],
       toolCall: { name: "edit_file", args: {} }
     });
-    assert.equal(e2.decision, "deny");
-    assert.match(e2.reason, /execute\(/);
+    assert.equal(e2.decision, "allow");
 
-    // run_command is gated immediately to `execute`
+    const e3 = runHook("pre-tool", {
+      conversationId: editConv,
+      workspacePaths: [tmpWs],
+      toolCall: { name: "edit_file", args: {} }
+    });
+    assert.equal(e3.decision, "deny");
+    assert.match(e3.reason, /execute\(/);
+
+    // Default hybridShellBudget = 1: 1st run_command allowed, 2nd gated to `execute`
+    const shellConv = `hybrid-mut-${Date.now()}`;
     const m1 = runHook("pre-tool", {
-      conversationId: `hybrid-mut-${Date.now()}`,
+      conversationId: shellConv,
       workspacePaths: [tmpWs],
       toolCall: { name: "run_command", args: { CommandLine: "npm test" } }
     });
-    assert.equal(m1.decision, "deny");
+    assert.equal(m1.decision, "allow");
 
-    logPass("Hybrid enforcement mode (2 reads + 1 edit fast-path, 3rd read / 2nd edit & run_command gated, fresh-turn reset)");
+    const m2 = runHook("pre-tool", {
+      conversationId: shellConv,
+      workspacePaths: [tmpWs],
+      toolCall: { name: "run_command", args: { CommandLine: "npm test" } }
+    });
+    assert.equal(m2.decision, "deny");
+
+    logPass("Hybrid enforcement mode (3 reads + 2 edits + 1 shell fast-path, overflow gated, fresh-turn reset)");
   } finally {
     fs.rmSync(tmpWs, { recursive: true, force: true });
   }
@@ -854,10 +876,11 @@ async function testAtomicRollbackSyntaxGuardAndDryRunOverlay() {
 
     const engine = new CodeModeEngine({});
 
-    // 1. Atomic rollback when script throws mid-flight
+    // 1. Atomic rollback when script throws mid-flight (opt-in atomic: true)
     const failedRun = await engine.execute({
       title: "Failing multi-file transaction",
       cwd: tmpWs,
+      atomic: true,
       code: `
         await edit({ path: "existing.ts", oldString: "count = 1", newString: "count = 999" });
         await write({ path: "created.ts", content: "export const temp = true;\\n" });
@@ -1286,8 +1309,8 @@ async function testTokenOptimizationsAndSerenaReadOnlyInspect() {
   const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), "cm-tokens-data-"));
   try {
     const { config } = loadConfig({ workspaceRoot: tmpWs, dataDir: tmpData });
-    assert.equal(config.maxOutputBytes, 4800);
-    assert.equal(config.hybridReadBudget, 2);
+    assert.equal(config.maxOutputBytes, 14000);
+    assert.equal(config.hybridReadBudget, 3);
     const rulesLen = fs.readFileSync(path.join(pluginRoot, "rules", "AGENTS.md"), "utf8").length;
     assert.ok(rulesLen < 2000, `rules/AGENTS.md too large (${rulesLen} chars)`);
 

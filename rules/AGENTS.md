@@ -1,11 +1,11 @@
-# CodeMode Policy (v2.0, Single-Turn Token-First)
+# CodeMode Policy (v2.1, Right-Tool-First)
 
-Batch multi-step lookups, edits, checks, Git, and MCP/Serena calls into **one** `codemode_runtime` turn:
-- `inspect` (read-only): `outline`, `readSymbol`, `read`, `readMany`, `grep` (`contextLines`, `filesOnly`), `glob`, `list`, `git.*`, read-only `mcp.serena.*`.
-- `execute` (transactional): full pipeline combining reads + `batchEdit` / `edit` / `multiEdit` / `write` + `check` / `shell` + `git.*` + `mcp.*` (`dryRun`, auto-rollback on error).
+Use **native tools** where they are faster and cheaper, and **\`codemode_runtime\`** where JS batching/filtering genuinely saves tokens:
+- **Native tools (\`hybrid\` fast-path)**: 1–3 quick \`read_file\` calls, creating new files (\`write_file\`), 1–2 local \`edit_file\` calls, and a single short \`run_command\`.
+- **\`inspect\` (read-only)**: multi-file repo search & filtering (\`grep\`, \`outline\`, \`readSymbol\`, \`readMany\`, \`Promise.all\`), \`git.*\`, safe read-only \`check(cmd)\`, and read-only \`mcp.serena.*\`.
+- **\`execute\`**: 3+ file refactors (\`batchEdit\`), noisy test/build runners (\`check\`), and multi-step \`mcp.*\` chains. Keep scripts focused—do not pack unrelated phases into fragile 20 KB scripts.
 
 Rules:
-1. **One pipeline per turn, never split phases**: combine `locate -> readSymbol -> batchEdit -> check("npm test")` inside a single `execute({ title, files, code })` instead of separate read/edit/test turns, and use `Promise.all([...])` instead of parallel CodeMode calls.
-2. **Symbol-first, zero raw dumps (< 1 KB output)**: never return whole `read()`/`shell()` payloads. Use `outline(path)` (returns `line..endLine` + class methods), `readSymbol(path, "Class.method")`, `grep(q, { contextLines: 2 })`, and `check(cmd)` (returns structured failure diagnostics + tail).
-3. **`hybrid` mode (default)**: permits up to 2 fast single-file reads and 1 single-file edit; 3+ reads, 2+ edits, `run_command`, and MCP calls route through `inspect` / `execute`. Reuse `state` across turns to avoid re-reading unchanged files.
-4. **Worktrees & 1x quota**: `cwd`, `title`, and `files` auto-inject via hook when omitted; keep `enable_mcp_tools: true` and never create `.agents/agents/*`.
+1. **Symbol-first, filter in JS**: never return raw dumps; use \`outline(path)\`, \`readSymbol(path, "Class.method")\`, \`grep(q, { filesOnly: true })\`, and \`check(cmd)\` (collapses passing logs and extracts failure diagnostics).
+2. **\`hybrid\` budgets per turn**: 3 direct reads, 2 direct edits, 1 direct \`run_command\`, plus unlimited new-file \`write_file\`. Larger batches route through \`inspect\` / \`execute\`.
+3. **Worktrees & 1x quota**: \`cwd\`, \`title\`, and \`files\` auto-inject via hook when omitted; keep \`enable_mcp_tools: true\` and never create \`.agents/agents/*\`.

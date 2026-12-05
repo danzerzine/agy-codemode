@@ -1234,12 +1234,25 @@ export function createBuiltinTools({
     );
   }
 
+  function normalizeEditChunk(ch) {
+    const item = ch || {};
+    const oldString =
+      item.oldString ?? item.TargetContent ?? item.old_string ?? item.target ?? item.old ?? item.find ?? item.oldText;
+    const newString =
+      item.newString ?? item.ReplacementContent ?? item.new_string ?? item.replacement ?? item.new ?? item.replace ?? item.newText;
+    if (newString === undefined) {
+      throw new Error(
+        "Edit requires `newString` (or `replacement` / `new`). Pass '' explicitly to delete text."
+      );
+    }
+    const replaceAll = Boolean(item.replaceAll ?? item.AllowMultiple ?? item.replace_all ?? false);
+    return { oldString, newString, replaceAll };
+  }
+
   async function edit(input) {
     const opts = input || {};
     const rawPath = opts.path ?? opts.TargetFile ?? opts.file_path;
-    const oldString = opts.oldString ?? opts.TargetContent ?? opts.old_string;
-    const newString = opts.newString ?? opts.ReplacementContent ?? opts.new_string ?? "";
-    const replaceAll = Boolean(opts.replaceAll ?? opts.AllowMultiple ?? opts.replace_all ?? false);
+    const { oldString, newString, replaceAll } = normalizeEditChunk(opts);
 
     const absPath = resolveTargetPath(rawPath, workspaceRoot, {
       allowOutsideWorkspace,
@@ -1292,10 +1305,7 @@ export function createBuiltinTools({
     let totalReplacements = 0;
 
     for (let idx = 0; idx < chunks.length; idx++) {
-      const ch = chunks[idx] || {};
-      const oldString = ch.oldString ?? ch.TargetContent ?? ch.old_string;
-      const newString = ch.newString ?? ch.ReplacementContent ?? ch.new_string ?? "";
-      const replaceAll = Boolean(ch.replaceAll ?? ch.AllowMultiple ?? ch.replace_all ?? false);
+      const { oldString, newString, replaceAll } = normalizeEditChunk(chunks[idx]);
       const res = applySingleReplacement(
         working,
         oldString,
@@ -1351,40 +1361,65 @@ export function createBuiltinTools({
     emitTrace("batchEdit", { files: byFile.size, edits: list.length });
     notifyProgress(`${dryRun ? "[dryRun] " : ""}batchEdit (${byFile.size} files)`);
 
-    const summaryFiles = [];
-    let totalReplacements = 0;
+    // Preflight-validate all edits across all files in memory before writing anything to disk
+    const prepared = [];
+    const preflightErrors = [];
 
     for (const [absPath, fileEdits] of byFile.entries()) {
       const label = relDisplay(absPath, workspaceRoot);
-      let working = await journal.readUtf8(absPath);
+      let working;
+      try {
+        working = await journal.readUtf8(absPath);
+      } catch (err) {
+        preflightErrors.push(`${label}: ${err?.message || String(err)}`);
+        continue;
+      }
       let fileReplacements = 0;
       const modes = new Set();
+      let fileFailed = false;
 
       for (let idx = 0; idx < fileEdits.length; idx++) {
-        const ch = fileEdits[idx] || {};
-        const oldString = ch.oldString ?? ch.TargetContent ?? ch.old_string;
-        const newString = ch.newString ?? ch.ReplacementContent ?? ch.new_string ?? "";
-        const replaceAll = Boolean(ch.replaceAll ?? ch.AllowMultiple ?? ch.replace_all ?? false);
-        const res = applySingleReplacement(
-          working,
-          oldString,
-          newString,
-          replaceAll,
-          `${label} (edit #${idx + 1})`
-        );
-        working = res.updated;
-        fileReplacements += res.replacements;
-        modes.add(res.matchMode);
+        try {
+          const { oldString, newString, replaceAll } = normalizeEditChunk(fileEdits[idx]);
+          const res = applySingleReplacement(
+            working,
+            oldString,
+            newString,
+            replaceAll,
+            `${label} (edit #${idx + 1})`
+          );
+          working = res.updated;
+          fileReplacements += res.replacements;
+          modes.add(res.matchMode);
+        } catch (err) {
+          preflightErrors.push(err?.message || String(err));
+          fileFailed = true;
+          break;
+        }
       }
 
-      await journal.writeUtf8(absPath, working);
-      activity.editedFiles.add(label);
-      if (fileCache) fileCache.delete(absPath);
-      totalReplacements += fileReplacements;
+      if (!fileFailed) {
+        prepared.push({ absPath, label, working, fileReplacements, modes });
+      }
+    }
+
+    if (preflightErrors.length > 0) {
+      throw new Error(
+        `batchEdit preflight failed (${preflightErrors.length} error${preflightErrors.length === 1 ? "" : "s"}, 0 files modified):\n${preflightErrors.join("\n")}`
+      );
+    }
+
+    const summaryFiles = [];
+    let totalReplacements = 0;
+    for (const item of prepared) {
+      await journal.writeUtf8(item.absPath, item.working);
+      activity.editedFiles.add(item.label);
+      if (fileCache) fileCache.delete(item.absPath);
+      totalReplacements += item.fileReplacements;
       summaryFiles.push({
-        path: label,
-        replacements: fileReplacements,
-        matchMode: modes.size === 1 ? [...modes][0] : [...modes].join("+")
+        path: item.label,
+        replacements: item.fileReplacements,
+        matchMode: item.modes.size === 1 ? [...item.modes][0] : [...item.modes].join("+")
       });
     }
 
@@ -1585,7 +1620,7 @@ export function createBuiltinTools({
     const includes = opts.includes ?? opts.Includes;
     const filesOnly = Boolean(opts.filesOnly ?? false);
     const contextLines = Math.min(10, Math.max(0, Number(opts.contextLines ?? 0)));
-    const maxResults = Math.min(1000, Number(opts.maxResults ?? 200));
+    const maxResults = Math.min(1000, Number(opts.maxResults ?? 40));
 
     const absTarget = resolveTargetPath(rawPath, workspaceRoot, { allowOutsideWorkspace });
     const relTarget = relDisplay(absTarget, workspaceRoot);
@@ -1598,8 +1633,9 @@ export function createBuiltinTools({
     notifyProgress(`grep "${previewValue(query, 32)}" in ${relTarget}`);
     activity.searches.push(`grep:${previewValue(query, 28)}`);
 
-    // Fast ripgrep path when not reading virtual dryRun overlays and no per-match context array is needed
-    if ((!dryRun || journal.overlay.size === 0) && contextLines === 0) {
+    // Fast ripgrep path when not reading virtual dryRun overlays
+    let candidateFilesFromRg = null;
+    if (!dryRun || journal.overlay.size === 0) {
       const rgRes = await tryRipgrep({
         query,
         absTarget,
@@ -1607,14 +1643,17 @@ export function createBuiltinTools({
         isRegex,
         caseInsensitive,
         includes,
-        filesOnly,
+        filesOnly: filesOnly || contextLines > 0,
         maxResults,
         onBytes: (n) => {
           activity.sandboxBytes += n;
         }
       });
       if (rgRes) {
-        return rgRes;
+        if (contextLines === 0 || filesOnly) {
+          return rgRes;
+        }
+        candidateFilesFromRg = rgRes.files.map((rel) => path.resolve(workspaceRoot, rel));
       }
     }
 
@@ -1651,11 +1690,14 @@ export function createBuiltinTools({
         }
         textContent = buf.toString("utf8");
       }
-      activity.sandboxBytes += Buffer.byteLength(textContent, "utf8");
       const lines = textContent.split(/\r?\n/);
       const relFile = relDisplay(filePath, workspaceRoot).replace(/\\/g, "/");
       for (let idx = 0; idx < lines.length; idx++) {
         if (regex.test(lines[idx])) {
+          if (idx === 0 || !visitedAbs.has(filePath + ":counted")) {
+            visitedAbs.add(filePath + ":counted");
+            activity.sandboxBytes += Buffer.byteLength(textContent, "utf8");
+          }
           if (filesOnly) {
             matchedFiles.push(relFile);
             return;
@@ -1708,15 +1750,23 @@ export function createBuiltinTools({
       }
     }
 
-    try {
-      const stat = await fsp.stat(absTarget);
-      if (stat.isFile()) {
-        await searchFile(absTarget);
-      } else {
-        await walk(absTarget);
+    if (candidateFilesFromRg) {
+      for (const fileAbs of candidateFilesFromRg) {
+        const capped = filesOnly ? matchedFiles.length >= maxResults : matches.length >= maxResults;
+        if (capped) break;
+        await searchFile(fileAbs);
       }
-    } catch {
-      // target might exist only in virtual overlay during dryRun
+    } else {
+      try {
+        const stat = await fsp.stat(absTarget);
+        if (stat.isFile()) {
+          await searchFile(absTarget);
+        } else {
+          await walk(absTarget);
+        }
+      } catch {
+        // target might exist only in virtual overlay during dryRun
+      }
     }
 
     if (dryRun) {

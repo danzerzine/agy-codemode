@@ -109,9 +109,17 @@ const GUEST_BOOTSTRAP_SOURCE = `
   };
   const tools = Object.create(null);
   for (const name of __builtinNames) {
-    const fn = (input, second, third) => {
+    const fn = (input, second, third, fourth) => {
       if (name === "readSymbol" && typeof input === "string" && typeof second === "string") {
         return invokeBuiltin("readSymbol", { ...(third || {}), path: input, symbol: second });
+      }
+      if (name === "write" && typeof input === "string" && typeof second === "string") {
+        return invokeBuiltin("write", { ...(third && typeof third === "object" ? third : {}), path: input, content: second });
+      }
+      if (name === "edit" && typeof input === "string" && typeof second === "string") {
+        const optsObj = fourth && typeof fourth === "object" ? fourth : (third && typeof third === "object" ? third : {});
+        const newStr = typeof third === "string" ? third : optsObj.newString;
+        return invokeBuiltin("edit", { ...optsObj, path: input, oldString: second, ...(newStr !== undefined ? { newString: newStr } : {}) });
       }
       if (second && typeof second === "object" && typeof input === "string") {
         const key = STR_KEY_MAP[name] || "path";
@@ -566,6 +574,7 @@ export class CodeModeEngine {
     readOnly = false,
     verifySyntax = false,
     rollbackOnError,
+    atomic,
     sessionId,
     onProgress
   } = {}) {
@@ -586,7 +595,7 @@ export class CodeModeEngine {
     const resolvedSessionId = this._resolveSessionId(sessionId, paths.workspaceRoot);
     const currentSessionState = this._getSessionState(resolvedSessionId);
     const fileCache = this._getFileCache(resolvedSessionId, config.enableFileCache);
-    const shouldRollbackOnError = rollbackOnError ?? config.atomicTransactions;
+    const shouldRollbackOnError = atomic ?? rollbackOnError ?? (verifySyntax ? true : config.atomicTransactions);
 
     const effectiveTimeout = Math.min(
       300_000,
@@ -649,9 +658,13 @@ export class CodeModeEngine {
       "multiEdit",
       "batchEdit",
       "shell",
-      "check",
       "fetch"
     ]);
+    const isSafeInspectCheckCmd = (cmd) => {
+      const s = String(cmd || "").trim();
+      if (!s || /[;&|><`$]/.test(s)) return false;
+      return /^(?:pytest|python3?\s+-m\s+(?:unittest|pytest)|npm\s+(?:test|run\s+(?:lint|test|typecheck|check))|ruff\s+(?:check|format\s+--check)|just\s+(?:lint|test|check)|tsc\s+--noEmit|go\s+test|cargo\s+(?:test|check)|node\s+(?:--test|tests\/))(?:s|$)/.test(s);
+    };
     const pendingHostCalls = new Set();
 
     const hostInvoke = (kindArg, target, args) => {
@@ -675,6 +688,14 @@ export class CodeModeEngine {
               throw new Error(
                 `Tool "${target}" is disabled in read-only \`inspect\` mode. Use \`execute\` instead.`
               );
+            }
+            if (readOnly && target === "check") {
+              const cmdStr = typeof args === "string" ? args : args?.command;
+              if (!isSafeInspectCheckCmd(cmdStr)) {
+                throw new Error(
+                  `check() in inspect() only allows single read-only test/lint commands (pytest, unittest, ruff, npm test, tsc --noEmit, etc.). Use execute() for arbitrary commands.`
+                );
+              }
             }
             const fn = builtins.all[target];
             if (typeof fn !== "function") {
@@ -968,6 +989,48 @@ ${jsBody}
   }
 }
 
+/**
+ * Proportionally shrink the largest string/array fields of a plain object so
+ * smaller fields survive intact when serialized output exceeds maxBytes.
+ */
+function shrinkObjectToBudget(val, maxBytes, compactOutput) {
+  if (!val || typeof val !== "object" || Array.isArray(val)) return val;
+  const raw = serializeSmartResult(val, compactOutput);
+  if (Buffer.byteLength(raw, "utf8") <= maxBytes) return val;
+
+  const clone = { ...val };
+  const elided = {};
+  const entries = Object.entries(clone)
+    .map(([k, v]) => [k, v, Buffer.byteLength(serializeSmartResult(v, compactOutput), "utf8")])
+    .sort((a, b) => b[2] - a[2]);
+
+  for (const [k, v, size] of entries) {
+    if (Buffer.byteLength(serializeSmartResult(clone, compactOutput), "utf8") <= maxBytes) break;
+    if (size < 512) continue;
+    const targetFieldBytes = Math.max(384, Math.floor(maxBytes * 0.35));
+    if (typeof v === "string") {
+      const sliced = utf8HeadTailSlice(v, targetFieldBytes, 0.45);
+      clone[k] = sliced.text;
+      elided[k] = `${formatBytesShort(size)} -> ${formatBytesShort(Buffer.byteLength(sliced.text, "utf8"))}`;
+    } else if (Array.isArray(v) && v.length > 3) {
+      const keep = Math.max(2, Math.floor((v.length * targetFieldBytes) / size));
+      if (keep < v.length) {
+        clone[k] = v.slice(0, keep);
+        elided[k] = `${v.length} -> ${keep} items`;
+      }
+    } else if (v && typeof v === "object") {
+      const s = serializeSmartResult(v, compactOutput);
+      const sliced = utf8HeadTailSlice(s, targetFieldBytes, 0.45);
+      clone[k] = sliced.text;
+      elided[k] = `${formatBytesShort(size)} -> ${formatBytesShort(Buffer.byteLength(sliced.text, "utf8"))}`;
+    }
+  }
+  if (Object.keys(elided).length > 0) {
+    clone._elided = elided;
+  }
+  return clone;
+}
+
 function formatExecutionOutput({
   banner,
   trace,
@@ -1024,7 +1087,8 @@ function formatExecutionOutput({
     const slicedErr = utf8HeadTailSlice(error, remainingBudget, 0.35);
     sections.push(`Error:\n${slicedErr.text}`);
   } else if (result !== undefined) {
-    const serialized = serializeSmartResult(result, compactOutput);
+    const budgetedResult = shrinkObjectToBudget(result, remainingBudget, compactOutput);
+    const serialized = serializeSmartResult(budgetedResult, compactOutput);
     const slicedOut = utf8HeadTailSlice(serialized, remainingBudget, 0.35);
     sections.push(`Output:\n${slicedOut.text}`);
   } else {

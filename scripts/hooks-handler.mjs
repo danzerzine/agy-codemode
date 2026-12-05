@@ -395,15 +395,27 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
       }
     }
 
-    // 2. Hybrid mode: allow 1 fast-path single read and 1 single-file edit per turn, gating chains/shell/MCP
+    // Allow creating brand-new files via native write_file in hybrid mode (avoids JS string-escaping bugs)
+    if (config.mode === "hybrid" && toolName === "write_file") {
+      const targetPath = toolArgs?.TargetFile || toolArgs?.file_path || toolArgs?.path;
+      if (typeof targetPath === "string" && targetPath.trim()) {
+        const resolvedTarget = path.isAbsolute(targetPath) ? targetPath : path.resolve(workspaceRoot, targetPath);
+        if (!fs.existsSync(resolvedTarget)) {
+          emitJson({ decision: "allow" });
+        }
+      }
+    }
+
+    // 2. Hybrid mode: fast-path budgets per turn for simple reads, edits, and single commands
     if (config.mode === "hybrid" && isWrappedTool(toolName, config.strictBlockMcp, serverName)) {
+      if (tracker.mcpUnavailableSubagent) {
+        emitJson({ decision: "allow" });
+      }
       const isReadOnlyTool = READ_ONLY_BUILTIN_TOOLS.has(toolName);
       if (isReadOnlyTool) {
-        if (tracker.mcpUnavailableSubagent || hasExplicitReadOnlySubagentMarker(payload)) {
-          if (!tracker.mcpUnavailableSubagent) {
-            tracker.mcpUnavailableSubagent = true;
-            writeTracker(convId, tracker);
-          }
+        if (hasExplicitReadOnlySubagentMarker(payload)) {
+          tracker.mcpUnavailableSubagent = true;
+          writeTracker(convId, tracker);
           emitJson({ decision: "allow" });
         }
         if (!tracker.hasUsedCodemode && tracker.strictReadDenials >= 1) {
@@ -411,7 +423,7 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
           writeTracker(convId, tracker);
           emitJson({ decision: "allow" });
         }
-        const budget = Number(config.hybridReadBudget ?? 1);
+        const budget = Number(config.hybridReadBudget ?? 3);
         if ((tracker.hybridReadsUsed || 0) < budget) {
           tracker.hybridReadsUsed = (tracker.hybridReadsUsed || 0) + 1;
           writeTracker(convId, tracker);
@@ -423,8 +435,17 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
         }
       }
 
+      if (toolName === "run_command") {
+        const shellBudget = Number(config.hybridShellBudget ?? 1);
+        if ((tracker.hybridShellsUsed || 0) < shellBudget) {
+          tracker.hybridShellsUsed = (tracker.hybridShellsUsed || 0) + 1;
+          writeTracker(convId, tracker);
+          emitJson({ decision: "allow" });
+        }
+      }
+
       if (toolName !== "run_command" && MUTATING_BUILTIN_TOOLS.has(toolName)) {
-        const editBudget = Number(config.hybridEditBudget ?? 1);
+        const editBudget = Number(config.hybridEditBudget ?? 2);
         if ((tracker.hybridEditsUsed || 0) < editBudget) {
           tracker.hybridEditsUsed = (tracker.hybridEditsUsed || 0) + 1;
           writeTracker(convId, tracker);
@@ -437,8 +458,8 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
         decision: "deny",
         reason:
           suggested === "inspect"
-            ? `[CodeMode hybrid] Batch 2+ lookups inside \`codemode_runtime\` -> \`inspect({ title: "<goal>", code })\` using \`outline()\`, \`readSymbol()\`, \`grep({ filesOnly: true })\`, and \`Promise.all([...])\` (<1 KB return).`
-            : `[CodeMode hybrid] Combine multi-file edits, checks, and MCP calls into ONE \`codemode_runtime\` -> \`execute({ title: "<goal>", code })\` pipeline (\`batchEdit\` + \`check('npm test')\`) so intermediate output stays out of context.`
+            ? `[CodeMode hybrid] Batch additional lookups inside \`codemode_runtime\` -> \`inspect({ title: "<goal>", code })\` using \`outline()\`, \`readSymbol()\`, \`grep({ filesOnly: true })\`, and \`Promise.all([...])\`. `
+            : `[CodeMode hybrid] Use \`codemode_runtime\` -> \`execute({ title: "<goal>", code })\` for multi-file edits (\`batchEdit\`), noisy tests (\`check\`), or MCP chains so intermediate output stays out of context.`
       });
     }
 
@@ -495,10 +516,18 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
 
     const tracker = readTracker(convId);
     if (isCodemodeOwnTool(toolName)) {
-      tracker.hasUsedCodemode = true;
+      const errText = String(payload?.toolResult?.error || payload?.error || "");
+      const mcpBroken = /(?:server name .* not found|is not enabled for server|ECONNREFUSED|MCP error)/i.test(errText);
+      if (mcpBroken) {
+        tracker.mcpUnavailableSubagent = true;
+      } else {
+        tracker.hasUsedCodemode = true;
+        tracker.mcpUnavailableSubagent = false;
+      }
       tracker.strictReadDenials = 0;
       tracker.hybridReadsUsed = 0;
       tracker.hybridEditsUsed = 0;
+      tracker.hybridShellsUsed = 0;
       tracker.streak = 0;
       writeTracker(convId, tracker);
     } else if (config.mode === "smart" && isWrappedTool(toolName, true, serverName)) {
@@ -518,11 +547,12 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
     // Reset single-turn hybrid fast-path budgets on every new user turn (invocationNum === 0 or counter rewind)
     if (
       config.mode === "hybrid" &&
-      (tracker.hybridReadsUsed > 0 || tracker.hybridEditsUsed > 0) &&
+      (tracker.hybridReadsUsed > 0 || tracker.hybridEditsUsed > 0 || tracker.hybridShellsUsed > 0) &&
       (invNum === 0 || invNum < (tracker.lastInvocationSeen ?? -1))
     ) {
       tracker.hybridReadsUsed = 0;
       tracker.hybridEditsUsed = 0;
+      tracker.hybridShellsUsed = 0;
       dirty = true;
     }
     if (tracker.lastInvocationSeen !== invNum) {
