@@ -3,6 +3,27 @@
 All notable changes to **agy-codemode** are documented in this file.
 Format follows Keep a Changelog and Semantic Versioning.
 
+## [2.1.0] - 2026-12-05
+
+### Added
+
+- **Weekly Trajectory Trace Report (`tools/trace-report.py`)**:
+  - Builds a weekly CodeMode usage report from Antigravity CLI conversation databases and logs, skipping temporary eval sessions, comparing consecutive N-day windows, and appending summary JSON lines to `evals/history.jsonl`.
+- **Plugin Sync Script (`scripts/sync-plugin.sh`)**:
+  - Added helper script for syncing plugin files.
+
+### Changed
+
+- **Honest Telemetry Naming**:
+  - Renamed estimated filtered-output metric to `filteredOutputTokensEstimate` in `scripts/lib/engine.mjs`, `scripts/cli.mjs`, and `tests/verify-plugin.mjs`.
+- **Tool-Choice Rule by Call Count**:
+  - Updated `rules/AGENTS.md` to batch based on tool call count (3+ reads/searches or 2+ edits/checks) rather than file count.
+
+### Fixed
+
+- **Model-Friendly Return Shapes, Sandbox Globals & Host Crash Guard**:
+  - Improved return shapes (array-like `grep`/`glob`/`list`, string-like `read`), added sandbox web globals and `require` hints, added host crash guard in `scripts/mcp-server.mjs`, and updated hook/engine handling in `scripts/hooks-handler.mjs` and `scripts/lib/engine.mjs`.
+
 ## [2.0.0] - 2026-12-03
 
 ### Added
