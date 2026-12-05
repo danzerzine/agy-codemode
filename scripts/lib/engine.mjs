@@ -587,7 +587,7 @@ export class CodeModeEngine {
       totalToolCalls: 0,
       totalSandboxBytes: 0,
       totalReturnedBytes: 0,
-      estimatedTokensSaved: 0,
+      filteredOutputTokensEstimate: 0,
       fuzzyEditsMatched: 0,
       cacheHits: 0,
       rollbacks: 0,
@@ -595,7 +595,10 @@ export class CodeModeEngine {
     };
     try {
       if (!fs.existsSync(fp)) return defaults;
-      return { ...defaults, ...JSON.parse(fs.readFileSync(fp, "utf8")) };
+      const raw = JSON.parse(fs.readFileSync(fp, "utf8"));
+      if (raw.filteredOutputTokensEstimate == null && raw.estimatedTokensSaved != null) raw.filteredOutputTokensEstimate = raw.estimatedTokensSaved;
+      delete raw.estimatedTokensSaved;
+      return { ...defaults, ...raw };
     } catch {
       return defaults;
     }
@@ -620,7 +623,7 @@ export class CodeModeEngine {
         totalToolCalls: prev.totalToolCalls + callCount,
         totalSandboxBytes: prev.totalSandboxBytes + sandboxBytes,
         totalReturnedBytes: prev.totalReturnedBytes + returnedBytes,
-        estimatedTokensSaved: prev.estimatedTokensSaved + Math.round(avoidedBytes / 3.8),
+        filteredOutputTokensEstimate: prev.filteredOutputTokensEstimate + Math.round(avoidedBytes / 3.8),
         fuzzyEditsMatched: prev.fuzzyEditsMatched + fuzzyMatches,
         cacheHits: prev.cacheHits + cacheHits,
         rollbacks: prev.rollbacks + (rolledBack ? 1 : 0),

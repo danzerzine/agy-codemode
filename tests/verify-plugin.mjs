@@ -1198,7 +1198,7 @@ async function testUtf8HeadTailElisionTraceCompressionAndCli() {
       encoding: "utf8"
     });
     assert.equal(statsRun.status, 0, statsRun.stderr);
-    assert.match(statsRun.stdout, /Est\. Tokens Saved/);
+    assert.match(statsRun.stdout, /Filtered output/);
 
     logPass("UTF-8 safe Cyrillic head+tail elision + trace ×N compression + scoped state + CLI doctor/stats");
   } finally {

@@ -92,7 +92,7 @@ if (subcmd === "stats") {
   console.log(`  Nested Calls Batched: ${s.totalToolCalls}`);
   console.log(`  Processed in Sandbox: ${formatBytes(s.totalSandboxBytes)}`);
   console.log(`  Returned to Context : ${formatBytes(s.totalReturnedBytes)} (−${ratio}%)`);
-  console.log(`  Est. Tokens Saved   : ~${s.estimatedTokensSaved.toLocaleString()} tokens`);
+  console.log(`  Filtered output    : ~${s.filteredOutputTokensEstimate.toLocaleString()} tokens (bytes/3.8 kept out of model context; an estimate, not a measured saving)`);
   console.log(`  Fuzzy Edits Rescued : ${s.fuzzyEditsMatched}`);
   console.log(`  Mtime Cache Hits    : ${s.cacheHits}`);
   console.log(`  Atomic Rollbacks    : ${s.rollbacks}`);
