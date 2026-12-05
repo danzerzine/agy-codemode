@@ -35,6 +35,19 @@ const GUEST_BOOTSTRAP_SOURCE = `
           });
         }
       }
+      if (typeof obj.content === "string") {
+        for (const m of ["trim", "split", "includes", "slice", "match", "matchAll", "replace", "replaceAll", "startsWith", "endsWith", "indexOf", "lastIndexOf", "toLowerCase", "toUpperCase", "substring", "search", "trimStart", "trimEnd", "at", "charAt", "padStart", "padEnd", "localeCompare", "normalize", "repeat", "concat"]) {
+          if (!(m in obj)) {
+            Object.defineProperty(obj, m, {
+              value: function (...a) { return String.prototype[m].apply(this.content, a); },
+              enumerable: false,
+              configurable: true
+            });
+          }
+        }
+        Object.defineProperty(obj, "toString", { value() { return this.content; }, enumerable: false, configurable: true });
+        Object.defineProperty(obj, Symbol.toPrimitive, { value() { return this.content; }, enumerable: false, configurable: true });
+      }
       if (Array.isArray(obj.files)) {
         for (let i = 0; i < obj.files.length; i++) {
           hydrateReadLike(obj.files[i]);
@@ -45,8 +58,9 @@ const GUEST_BOOTSTRAP_SOURCE = `
   }
 
   function hydrateGlobLike(val) {
-    if (val && typeof val === "object" && !Array.isArray(val) && Array.isArray(val.matches)) {
-      const arr = [...val.matches];
+    const globList = val && typeof val === "object" && !Array.isArray(val) ? (Array.isArray(val.matches) ? val.matches : Array.isArray(val.files) ? val.files : Array.isArray(val.paths) ? val.paths : null) : null;
+    if (globList) {
+      const arr = [...globList];
       Object.defineProperty(arr, "matches", {
         get() { return this; },
         enumerable: false,
@@ -73,13 +87,38 @@ const GUEST_BOOTSTRAP_SOURCE = `
   }
 
   function hydrateGrepLike(val) {
+    if (val && typeof val === "object" && !Array.isArray(val) && Array.isArray(val.matches)) {
+      // Models treat grep() as an array (.map/.slice/.length); keep object fields as non-enumerable props.
+      const arr = [...val.matches];
+      for (const [k, v] of Object.entries(val)) {
+        if (k === "matches") continue;
+        Object.defineProperty(arr, k, { value: v, enumerable: false, configurable: true });
+      }
+      Object.defineProperty(arr, "matches", { get() { return this; }, enumerable: false, configurable: true });
+      if (!("files" in val)) {
+        Object.defineProperty(arr, "files", {
+          get() {
+            const out = [];
+            const seen = new Set();
+            for (const m of this) {
+              const p = typeof m === "string" ? m : (m?.file ?? m?.path);
+              if (p && !seen.has(p)) { seen.add(p); out.push(p); }
+            }
+            return out;
+          },
+          enumerable: false,
+          configurable: true
+        });
+      }
+      return arr;
+    }
     if (val && typeof val === "object" && Array.isArray(val.matches) && !("files" in val)) {
       Object.defineProperty(val, "files", {
         get() {
           const out = [];
           const seen = new Set();
           for (const m of this.matches) {
-            const p = typeof m === "string" ? m : m?.path;
+            const p = typeof m === "string" ? m : (m?.file ?? m?.path);
             if (p && !seen.has(p)) {
               seen.add(p);
               out.push(p);
@@ -114,6 +153,12 @@ const GUEST_BOOTSTRAP_SOURCE = `
     const val = res.value;
     if (name === "read" || name === "readFile" || name === "readMany" || name === "readSymbol" || name === "view_file" || name === "Read") {
       return hydrateReadLike(val);
+    }
+    if ((name === "list" || name === "listDir") && val && typeof val === "object" && !Array.isArray(val) && Array.isArray(val.entries)) {
+      const arr = [...val.entries];
+      Object.defineProperty(arr, "entries", { get() { return this; }, enumerable: false, configurable: true });
+      Object.defineProperty(arr, "path", { value: val.path, enumerable: false, configurable: true });
+      return arr;
     }
     if (name === "glob" || name === "findFiles" || name === "find_by_name" || name === "Glob") {
       return hydrateGlobLike(val);
@@ -268,7 +313,10 @@ const GUEST_BOOTSTRAP_SOURCE = `
     check: tools.check,
     bash: tools.shell,
     fetch: tools.fetch,
-    Buffer: __hostBuffer
+    Buffer: __hostBuffer,
+    require: (mod) => {
+      throw new Error("require(" + JSON.stringify(String(mod)) + ") is not available in CodeMode. Use built-ins instead: read/readMany/glob/grep/edit/batchEdit/write/shell/check/git.");
+    }
   });
 
   return () => JSON.stringify(state);
@@ -748,7 +796,7 @@ export class CodeModeEngine {
     const isSafeInspectShellCmd = (cmd) => {
       const s = stripSafeCd(cmd);
       if (!s) return false;
-      if (/^git\s+(?:status|diff|log|show|rev-parse|branch)(?:\s|$)/.test(s)) return true;
+      if (/^git\s+(?:-C\s+(?:"[^"]+"|'[^']+'|\S+)\s+)?(?:status|diff|log|show|rev-parse|branch)(?:\s|$)/.test(s)) return true;
       return isSafeInspectCheckCmd(cmd);
     };
     const pendingHostCalls = new Set();
@@ -777,9 +825,9 @@ export class CodeModeEngine {
             }
             if (readOnly && target === "check") {
               const cmdStr = typeof args === "string" ? args : args?.command;
-              if (!isSafeInspectCheckCmd(cmdStr)) {
+              if (!isSafeInspectShellCmd(cmdStr)) {
                 throw new Error(
-                  `check() in inspect() only allows single read-only test/lint commands (pytest, unittest, ruff, npm test, tsc --noEmit, etc.). Use execute() for arbitrary commands.`
+                  `check() in inspect() only allows single read-only git/test/lint commands (git status/diff/log, pytest, unittest, ruff, npm test, tsc --noEmit, etc.). Use execute() for arbitrary commands.`
                 );
               }
             }
@@ -875,6 +923,10 @@ export class CodeModeEngine {
     const bootstrapScript = new vm.Script(GUEST_BOOTSTRAP_SOURCE, {
       filename: "codemode-bootstrap.js"
     });
+    context.TextDecoder = TextDecoder;
+    context.TextEncoder = TextEncoder;
+    context.atob = atob;
+    context.btoa = btoa;
     const initFn = bootstrapScript.runInContext(context, { timeout: 5_000 });
     const guestBuffer = Object.freeze({
       byteLength: (s, enc) => Buffer.byteLength(String(s ?? ""), enc),

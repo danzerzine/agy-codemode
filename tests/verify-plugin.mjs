@@ -121,7 +121,7 @@ async function testSandboxIsolationAndTypeScript() {
       cwd: tmpWs,
       code: `
         const hasProcess = typeof process !== "undefined";
-        const hasRequire = typeof require !== "undefined";
+        let hasRequire = false; try { hasRequire = typeof require === "function" && Boolean(require("fs")); } catch { hasRequire = false; }
         let evalBlocked = false;
         try {
           eval("1 + 1");
@@ -894,7 +894,35 @@ async function testHybridModeFastPathAndGating() {
     });
     assert.equal(m2.decision, "allow");
 
-    logPass("Hybrid zero-denial mode (native fast-path allowed without wasted denial turns)");
+    // Phase-accurate PreInvocation nudge: 3 reads -> no hint, 4th read -> inspect, 3 edits -> execute
+    const nudgeConv = `hybrid-nudge-${Date.now()}`;
+    for (let i = 0; i < 3; i++) {
+      runHook("post-tool", { conversationId: nudgeConv, workspacePaths: [tmpWs], toolCall: { name: "read_file", args: {} } });
+    }
+    const noHintYet = runHook("pre-invocation", { conversationId: nudgeConv, invocationNum: 1, workspacePaths: [tmpWs] });
+    assert.equal(noHintYet.injectSteps, undefined);
+
+    runHook("post-tool", { conversationId: nudgeConv, workspacePaths: [tmpWs], toolCall: { name: "read_file", args: {} } });
+    const readHint = runHook("pre-invocation", { conversationId: nudgeConv, invocationNum: 2, workspacePaths: [tmpWs] });
+    assert.equal(readHint.injectSteps.length, 1);
+    assert.match(readHint.injectSteps[0].systemMessage.systemMessage, /inspect\(/);
+
+    for (let i = 0; i < 3; i++) {
+      runHook("post-tool", { conversationId: nudgeConv, workspacePaths: [tmpWs], toolCall: { name: "edit_file", args: {} } });
+    }
+    const editHint = runHook("pre-invocation", { conversationId: nudgeConv, invocationNum: 5, workspacePaths: [tmpWs] });
+    assert.equal(editHint.injectSteps.length, 1);
+    assert.match(editHint.injectSteps[0].systemMessage.systemMessage, /execute\(/);
+    // The CLI decodes injectSteps into protobuf: only documented keys, metadata only user_markdown (string). Unknown/mistyped keys panic the hook.
+    for (const step of [...readHint.injectSteps, ...editHint.injectSteps]) {
+      assert.deepEqual(Object.keys(step), ["systemMessage"]);
+      const sm = step.systemMessage;
+      assert.equal(typeof sm.systemMessage, "string");
+      for (const k of Object.keys(sm)) assert.ok(k === "systemMessage" || k === "metadata", `unexpected key ${k}`);
+      if (sm.metadata) for (const [k, v] of Object.entries(sm.metadata)) { assert.equal(k, "user_markdown"); assert.equal(typeof v, "string"); }
+    }
+
+    logPass("Hybrid zero-denial mode + phase-accurate read/mutating PreInvocation nudges");
   } finally {
     rmTempDir(tmpWs);
   }
@@ -1295,7 +1323,22 @@ async function testRunnerConsolidationAndLegacyAliasCompatibility() {
       assert.equal(inspectRes.result.isError, false);
       assert.match(inspectRes.result.content[0].text, /hello/);
 
-      // Read-only git command allowed via shell() inside inspect()
+      // Read-only git command allowed via check() and shell() inside inspect()
+      const gitCheckRes = await rpc("tools/call", {
+        name: "inspect",
+        arguments: { title: "Read-only check git", cwd: tmpWs, code: `return (await check("git --version")).exitCode;` }
+      });
+      // git --version is not in allowlist, git status is
+      assert.equal(gitCheckRes.result.isError, true);
+
+      const gitStatusCheckRes = await rpc("tools/call", {
+        name: "inspect",
+        arguments: { title: "Read-only check git status", cwd: tmpWs, code: `const r = await check("git status"); const r2 = await check("git -C . status --short"); return typeof r.exitCode === "number" && typeof r2.exitCode === "number";` }
+      });
+      assert.equal(gitStatusCheckRes.result.isError, false, gitStatusCheckRes.result.content[0].text);
+      assert.match(gitStatusCheckRes.result.content[0].text, /true/);
+
+      // Piped shell command must be rejected in inspect()
       const gitInspectRes = await rpc("tools/call", {
         name: "inspect",
         arguments: { title: "Read-only shell git", cwd: tmpWs, code: `return (await shell("git --version || true")).ok;` }
@@ -1377,7 +1420,7 @@ async function testTokenOptimizationsAndSerenaReadOnlyInspect() {
   const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), "cm-tokens-data-"));
   try {
     const { config } = loadConfig({ workspaceRoot: tmpWs, dataDir: tmpData });
-    assert.equal(config.maxOutputBytes, 9500);
+    assert.equal(config.maxOutputBytes, 18000);
     assert.equal(config.hybridReadBudget, 3);
     const rulesLen = fs.readFileSync(path.join(pluginRoot, "rules", "AGENTS.md"), "utf8").length;
     assert.ok(rulesLen < 2000, `rules/AGENTS.md too large (${rulesLen} chars)`);
@@ -1492,6 +1535,53 @@ rl.on("line", (line) => {
   }
 }
 
+// Return shapes real models assume (from failed 2.0 traces): grep/glob/list behave like arrays,
+// read() behaves like a string, common web globals exist, require() explains itself.
+async function testModelFriendlyReturnShapes() {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), "cm-shapes-test-"));
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), "cm-shapes-data-"));
+  try {
+    fs.writeFileSync(path.join(tmpWs, "a.txt"), "  hello needle\n");
+    fs.writeFileSync(path.join(tmpWs, "b.txt"), "needle two\n");
+    const engine = new CodeModeEngine({ dataDir: tmpData });
+    const r = await engine.execute({
+      cwd: tmpWs,
+      code: `
+        const hits = await grep("needle", { path: "." });
+        const files = await glob("*.txt");
+        const ls = await list({ path: "." });
+        const txt = await read("a.txt");
+        let req = "";
+        try { require("fs"); } catch (e) { req = e.message; }
+        return {
+          grepSlice: hits.slice(0, 1).length, grepMap: hits.map(h => h.path || h).length, grepFiles: hits.files.length,
+          grepMatches: hits.matches.length, globMap: files.map(f => f).length, listMap: ls.map(e => e.name || e).length,
+          trimmed: txt.trim(), inc: txt.includes("needle"), tmpl: String(txt).includes("hello"),
+          dec: new TextDecoder().decode(new TextEncoder().encode("ок")), b64: atob(btoa("x")), req
+        };
+      `
+    });
+    assert.equal(r.isError, false, r.formatted);
+    const v = r.result;
+    assert.equal(v.grepSlice, 1);
+    assert.equal(v.grepMap, 2);
+    assert.equal(v.grepFiles, 2);
+    assert.equal(v.grepMatches, 2);
+    assert.equal(v.globMap, 2);
+    assert.ok(v.listMap >= 2);
+    assert.equal(v.trimmed, "hello needle");
+    assert.equal(v.inc, true);
+    assert.equal(v.tmpl, true);
+    assert.equal(v.dec, "ок");
+    assert.equal(v.b64, "x");
+    assert.match(v.req, /not available in CodeMode/);
+    logPass("Model-friendly return shapes (array-like grep/glob/list, string-like read, web globals, require hint)");
+  } finally {
+    rmTempDir(tmpWs);
+    rmTempDir(tmpData);
+  }
+}
+
 console.log("Running Antigravity CodeMode v2.0 plugin verification suite...");
 await testManifestAndStructure();
 await testSandboxIsolationAndTypeScript();
@@ -1508,4 +1598,5 @@ await testDeclarativeV2PrimitivesAndZeroDupSerialization();
 await testUtf8HeadTailElisionTraceCompressionAndCli();
 await testRunnerConsolidationAndLegacyAliasCompatibility();
 await testTokenOptimizationsAndSerenaReadOnlyInspect();
+await testModelFriendlyReturnShapes();
 console.log("All checks passed!");

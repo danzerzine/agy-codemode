@@ -402,5 +402,8 @@ const shutdown = () => {
 };
 
 process.stdin.on("end", shutdown);
+// Guest code can leave rejected promises behind; never let them kill the server.
+process.on("unhandledRejection", (err) => { try { process.stderr.write(`[codemode] unhandled rejection: ${err?.stack || err}\n`); } catch {} });
+process.on("uncaughtException", (err) => { try { process.stderr.write(`[codemode] uncaught exception: ${err?.stack || err}\n`); } catch {} });
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);

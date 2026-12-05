@@ -269,6 +269,8 @@ function readTracker(conversationId) {
   const fp = getTrackerPath(conversationId);
   const defaults = {
     streak: 0,
+    readStreak: 0,
+    mutatingStreak: 0,
     hybridReadsUsed: 0,
     hybridEditsUsed: 0,
     lastInvocationSeen: -1,
@@ -477,9 +479,16 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
       tracker.hybridEditsUsed = 0;
       tracker.hybridShellsUsed = 0;
       tracker.streak = 0;
+      tracker.readStreak = 0;
+      tracker.mutatingStreak = 0;
       writeTracker(convId, tracker);
     } else if ((config.mode === "smart" || config.mode === "hybrid") && isWrappedTool(toolName, true, serverName)) {
       tracker.streak = (tracker.streak || 0) + 1;
+      if (READ_ONLY_BUILTIN_TOOLS.has(toolName)) {
+        tracker.readStreak = (tracker.readStreak || 0) + 1;
+      } else {
+        tracker.mutatingStreak = (tracker.mutatingStreak || 0) + 1;
+      }
       writeTracker(convId, tracker);
     }
 
@@ -517,28 +526,59 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
       dirty = true;
       injectSteps.push({
         systemMessage: {
-          systemMessage: `[CodeMode] Isolated workspace/worktree detected: "${activeWorkspace}". \`cwd\` and \`title\` are auto-injected by PreToolUse when calling \`codemode_runtime\`.`,
-          metadata: { source: "codemode-worktree" }
+          systemMessage: `[CodeMode] Isolated workspace/worktree detected: "${activeWorkspace}". \`cwd\` and \`title\` are auto-injected by PreToolUse when calling \`codemode_runtime\`.`
         }
       });
     }
 
-    if (config.mode === "smart" || config.mode === "hybrid") {
-      const threshold = config.mode === "hybrid" ? Math.max(3, Number(config.streakThreshold || 2)) : Number(config.streakThreshold || 2);
-      if (
-        tracker.streak >= threshold &&
-        (tracker.hintsSent || 0) < 3 &&
-        invNum - (tracker.lastHintAtInvocation ?? -10) >= 3
-      ) {
+    if (
+      config.mode === "hybrid" &&
+      (tracker.hintsSent || 0) < 3 &&
+      invNum - (tracker.lastHintAtInvocation ?? -10) >= 3
+    ) {
+      if ((tracker.mutatingStreak || 0) >= 3) {
         tracker.streak = 0;
+        tracker.readStreak = 0;
+        tracker.mutatingStreak = 0;
         tracker.hintsSent = (tracker.hintsSent || 0) + 1;
         tracker.lastHintAtInvocation = invNum;
         dirty = true;
         injectSteps.push({
           systemMessage: {
             systemMessage:
-              "[CodeMode] Multiple sequential tool calls detected. Batch reads, edits, checks, and MCP calls into a single `codemode_runtime` `execute({ title, code })` pipeline (`readSymbol` + `batchEdit` + `check`).",
-            metadata: { source: "codemode-plugin" }
+              "[CodeMode] Multiple sequential edits/commands detected. Batch remaining edits and checks into one `codemode_runtime` `execute({ title, code })` call (`batchEdit` + `check`)."
+          }
+        });
+      } else if ((tracker.readStreak || 0) >= 4) {
+        tracker.streak = 0;
+        tracker.readStreak = 0;
+        tracker.hintsSent = (tracker.hintsSent || 0) + 1;
+        tracker.lastHintAtInvocation = invNum;
+        dirty = true;
+        injectSteps.push({
+          systemMessage: {
+            systemMessage:
+              "[CodeMode] 4+ sequential read/search calls detected. Batch remaining discovery into one `codemode_runtime` `inspect({ title, code })` call (`glob` + `grep` + `read` via `Promise.all`)."
+          }
+        });
+      }
+    } else if (config.mode === "smart") {
+      const threshold = Number(config.streakThreshold || 2);
+      if (
+        tracker.streak >= threshold &&
+        (tracker.hintsSent || 0) < 3 &&
+        invNum - (tracker.lastHintAtInvocation ?? -10) >= 3
+      ) {
+        tracker.streak = 0;
+        tracker.readStreak = 0;
+        tracker.mutatingStreak = 0;
+        tracker.hintsSent = (tracker.hintsSent || 0) + 1;
+        tracker.lastHintAtInvocation = invNum;
+        dirty = true;
+        injectSteps.push({
+          systemMessage: {
+            systemMessage:
+              "[CodeMode] Multiple sequential tool calls detected. Batch reads, edits, checks, and MCP calls into a single `codemode_runtime` `execute({ title, code })` pipeline (`readSymbol` + `batchEdit` + `check`)."
           }
         });
       }

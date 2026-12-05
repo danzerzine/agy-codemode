@@ -2065,7 +2065,7 @@ export function createBuiltinTools({
 
     const diagnostics = parseDiagnosticsFromOutput(combined);
     const tail = nonEmptyLines.slice(-tailLinesCount).join("\n");
-    const slicedTail = utf8HeadTailSlice(tail, 2000, 0.25);
+    const slicedTail = utf8HeadTailSlice(tail, 4000, 0.25);
 
     return {
       ok: false,
